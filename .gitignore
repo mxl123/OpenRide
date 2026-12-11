@@ -11,3 +11,10 @@ __pycache__/
 *.py[cod]
 *.apk
 *.idsig
+ios/.build/
+ios/OpenRideCore/.build/
+ios/OpenRide.xcodeproj/
+*.xcuserdata/
+DerivedData/
+.DS_Store
+

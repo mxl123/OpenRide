@@ -1,0 +1,1275 @@
+import CoreBluetooth
+import Foundation
+import Observation
+import OpenRideCore
+import SwiftUI
+
+@Observable
+@MainActor
+public final class AppStore {
+    public static let shared = AppStore()
+
+    // MARK: - Persisted State
+    public var settings: RideSettings {
+        didSet { persistSettings(); applyMonitoringState() }
+    }
+    public var vehicles: [SavedVehicle] {
+        didSet { persistVehicles() }
+    }
+    public var events: [RideEvent] {
+        didSet { persistEvents() }
+    }
+
+    // MARK: - Live Runtime State
+    public var bluetoothState: CBManagerState = .unknown
+    public var discoveredPeripherals: [DiscoveredPeripheral] = []
+    public var isDiscoveryScanning: Bool = false
+    public var control = VehicleControlState()
+    public var monitor = MonitorState()
+    public var demo = DemoModeState()
+    public var isCalibrating: Bool = false
+    public var toastMessage: String?
+
+    // MARK: - Cloud Accounts
+    public var cloudAccounts: [VehicleBrand: CloudAccountState] = [
+        .aima: CloudAccountState(),
+        .yadea: CloudAccountState()
+    ]
+
+    // MARK: - Dependencies
+    private let keychain: KeychainStore
+    private let bleManager: BLEVehicleManager
+    private let defaults: UserDefaults
+    private var cloudClients: [VehicleBrand: VehicleCloudService] = [:]
+    private var cloudSessions: [VehicleBrand: [String: String]] = [:]
+
+    private let operationQueue = DispatchQueue(label: "org.openride.ios.vehicle-ops", qos: .userInitiated)
+    private var proximityEngine = ProximityEngine()
+    private var calibrationSamples = CalibrationSamples()
+    private var calibrationStartTime: Date?
+    private var lastAutoTriggerAt: Date?
+    private var autoAttemptedForApproach = false
+    private var monitorTickTask: Task<Void, Never>?
+    private var demoTask: Task<Void, Never>?
+    private var demoSession: DemoSession?
+    private var toastTask: Task<Void, Never>?
+
+    private enum StorageKey {
+        static let settings = "openride.ios.settings.v1"
+        static let vehicles = "openride.ios.vehicles.v1"
+        static let events = "openride.ios.events.v1"
+    }
+
+    private enum PendingCloudAuth {
+        case sms(phone: String, registration: Bool)
+        case login(phone: String, code: String)
+        case register(phone: String, code: String, password: String)
+    }
+    private var pendingAuth: [VehicleBrand: PendingCloudAuth] = [:]
+
+    public init(
+        keychain: KeychainStore = .shared,
+        bleManager: BLEVehicleManager = BLEVehicleManager(),
+        defaults: UserDefaults = .standard
+    ) {
+        self.keychain = keychain
+        self.bleManager = bleManager
+        self.defaults = defaults
+
+        if let data = defaults.data(forKey: StorageKey.settings),
+           let decoded = try? JSONDecoder().decode(RideSettings.self, from: data) {
+            self.settings = decoded
+        } else {
+            self.settings = RideSettings()
+        }
+
+        if let data = defaults.data(forKey: StorageKey.vehicles),
+           let decoded = try? JSONDecoder().decode([SavedVehicle].self, from: data) {
+            self.vehicles = decoded
+        } else {
+            self.vehicles = []
+        }
+
+        if let data = defaults.data(forKey: StorageKey.events),
+           let decoded = try? JSONDecoder().decode([RideEvent].self, from: data) {
+            self.events = decoded
+        } else {
+            self.events = []
+        }
+
+        let knownProto: (String) -> VehicleProtocol? = { [weak keychain] mac in
+            keychain?.readCredentials(for: mac)?.vehicleProtocol
+        }
+        self.cloudClients[.aima] = AimaCloudClient(existingProtocol: knownProto)
+        self.cloudClients[.yadea] = YadeaCloudClient(deviceId: keychain.deviceIdentifier(), existingProtocol: knownProto)
+
+        setupBluetoothCallbacks()
+        syncControlStateForSelectedVehicle()
+        restoreCloudSessions()
+        applyMonitoringState()
+    }
+
+    // MARK: - Computed Properties
+
+    public var selectedVehicle: SavedVehicle? {
+        vehicles.first { $0.id == settings.selectedVehicleId }
+    }
+
+    public var selectedDistanceConfig: VehicleDistanceConfig {
+        settings.distanceConfig(for: settings.selectedVehicleId)
+    }
+
+    public func hasKey(for vehicleId: String) -> Bool {
+        keychain.hasCredentials(for: vehicleId)
+    }
+
+    public func credentials(for vehicleId: String) -> VehicleCredentials? {
+        keychain.readCredentials(for: vehicleId)
+    }
+
+    // MARK: - Persistence
+
+    private func persistSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: StorageKey.settings)
+        }
+        if let session = demoSession {
+            session.reconfigure(
+                config: settings.proximityConfig(for: settings.selectedVehicleId),
+                cooldownMs: Int64(settings.cooldownSeconds) * 1000
+            )
+        }
+    }
+
+    private func persistVehicles() {
+        if let data = try? JSONEncoder().encode(vehicles) {
+            defaults.set(data, forKey: StorageKey.vehicles)
+        }
+    }
+
+    private func persistEvents() {
+        if let data = try? JSONEncoder().encode(events) {
+            defaults.set(data, forKey: StorageKey.events)
+        }
+    }
+
+    // MARK: - Toast & Activity Log
+
+    public func showToast(_ text: String) {
+        toastTask?.cancel()
+        toastMessage = text
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+
+    public func recordEvent(title: String, detail: String, demo: Bool = false, symbol: String = "antenna.radiowaves.left.and.right") {
+        let event = RideEvent(title: title, detail: detail, isDemo: demo, symbolName: symbol)
+        events = Array(([event] + events).prefix(120))
+    }
+
+    public func clearHistory() {
+        events = []
+        showToast("已清除活动记录")
+    }
+
+    // MARK: - Bluetooth Callbacks & Discovery
+
+    private func setupBluetoothCallbacks() {
+        bleManager.onBluetoothStateChanged = { [weak self] state in
+            Task { @MainActor in
+                self?.bluetoothState = state
+                if state != .poweredOn {
+                    self?.monitor.isScanning = false
+                    self?.monitor.errorMessage = Self.bluetoothStateHint(state)
+                } else {
+                    self?.monitor.errorMessage = nil
+                    self?.applyMonitoringState()
+                }
+            }
+        }
+
+        bleManager.onDiscoveredPeripheral = { [weak self] peripheral in
+            Task { @MainActor in
+                self?.upsertDiscovered(peripheral)
+            }
+        }
+
+        bleManager.onMonitoredRssi = { [weak self] peripheralId, rssi in
+            Task { @MainActor in
+                self?.handleMonitoredRssi(peripheralId: peripheralId, rssi: rssi)
+            }
+        }
+
+        bleManager.onConnectionChanged = { [weak self] peripheralId, connected in
+            Task { @MainActor in
+                guard let self, self.selectedVehicle?.peripheralIdentifier == peripheralId else { return }
+                self.control.connected = connected
+            }
+        }
+    }
+
+    private static func bluetoothStateHint(_ state: CBManagerState) -> String? {
+        switch state {
+        case .poweredOn: return nil
+        case .poweredOff: return "蓝牙已关闭，请在控制中心或系统设置中开启"
+        case .unauthorized: return "未授予蓝牙权限，请在系统设置中允许 OpenRide 使用蓝牙"
+        case .unsupported: return "当前设备不支持低功耗蓝牙"
+        default: return "正在初始化蓝牙…"
+        }
+    }
+
+    private func upsertDiscovered(_ item: DiscoveredPeripheral) {
+        if let idx = discoveredPeripherals.firstIndex(where: { $0.id == item.id }) {
+            discoveredPeripherals[idx] = item
+        } else {
+            discoveredPeripherals.append(item)
+        }
+        discoveredPeripherals.sort { lhs, rhs in
+            if lhs.isLikelyVehicle != rhs.isLikelyVehicle {
+                return lhs.isLikelyVehicle && !rhs.isLikelyVehicle
+            }
+            return lhs.rssi > rhs.rssi
+        }
+    }
+
+    public func startDiscoveryScan() {
+        discoveredPeripherals.removeAll()
+        isDiscoveryScanning = true
+        bleManager.startDiscoveryScan()
+    }
+
+    public func stopDiscoveryScan() {
+        isDiscoveryScanning = false
+        bleManager.stopDiscoveryScan()
+    }
+
+    // MARK: - Vehicle Management
+
+    public func selectVehicle(_ vehicleId: String) {
+        guard settings.selectedVehicleId != vehicleId else { return }
+        cancelCalibration()
+        settings.selectedVehicleId = vehicleId
+        autoAttemptedForApproach = false
+        proximityEngine = ProximityEngine(initialConfig: settings.proximityConfig(for: vehicleId))
+        syncControlStateForSelectedVehicle()
+        applyMonitoringState()
+    }
+
+    public func addOrBindPeripheral(_ peripheral: DiscoveredPeripheral, toExistingVehicleId targetId: String? = nil) {
+        if let targetId, let idx = vehicles.firstIndex(where: { $0.id == targetId }) {
+            vehicles[idx].peripheralIdentifier = peripheral.id
+            if vehicles[idx].macAddress == nil, let mac = peripheral.inferredMac {
+                vehicles[idx].macAddress = mac
+            }
+            selectVehicle(targetId)
+            showToast("已绑定蓝牙设备「\(peripheral.name)」")
+            recordEvent(title: "绑定蓝牙设备", detail: "\(vehicles[idx].name) 已关联 \(peripheral.name)", symbol: "link")
+            return
+        }
+
+        if let mac = peripheral.inferredMac, let idx = vehicles.firstIndex(where: { $0.id == mac || $0.macAddress == mac }) {
+            vehicles[idx].peripheralIdentifier = peripheral.id
+            selectVehicle(vehicles[idx].id)
+            showToast("已关联车辆「\(vehicles[idx].name)」")
+            return
+        }
+
+        let vehicleId = peripheral.inferredMac ?? peripheral.id.uuidString
+        let newVehicle = SavedVehicle(
+            id: vehicleId,
+            name: peripheral.name,
+            macAddress: peripheral.inferredMac,
+            peripheralIdentifier: peripheral.id
+        )
+        if let idx = vehicles.firstIndex(where: { $0.id == vehicleId }) {
+            vehicles[idx] = newVehicle
+        } else {
+            vehicles.append(newVehicle)
+        }
+        selectVehicle(vehicleId)
+        showToast("已添加车辆「\(peripheral.name)」")
+        recordEvent(title: "添加车辆", detail: peripheral.name, symbol: "plus.circle.fill")
+    }
+
+    public func removeVehicle(_ vehicle: SavedVehicle) {
+        keychain.deleteCredentials(for: vehicle.id)
+        settings.perVehicleDistance.removeValue(forKey: vehicle.id)
+        vehicles.removeAll { $0.id == vehicle.id }
+        if settings.selectedVehicleId == vehicle.id {
+            settings.selectedVehicleId = vehicles.first?.id ?? ""
+            if settings.selectedVehicleId.isEmpty {
+                settings.monitoringEnabled = false
+                settings.proximityMode = .off
+            }
+        }
+        syncControlStateForSelectedVehicle()
+        applyMonitoringState()
+        showToast("已移除车辆「\(vehicle.name)」")
+        recordEvent(title: "移除车辆", detail: vehicle.name, symbol: "trash")
+    }
+
+    public func renameVehicle(_ vehicleId: String, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = vehicles.firstIndex(where: { $0.id == vehicleId }) else { return }
+        vehicles[idx].name = trimmed
+    }
+
+    public func updateVehicleMac(_ vehicleId: String, mac: String) {
+        guard let normalized = CloudMacNormalizer.normalizeMac(mac),
+              let idx = vehicles.firstIndex(where: { $0.id == vehicleId }) else {
+            showToast("蓝牙 MAC 地址格式无效")
+            return
+        }
+        vehicles[idx].macAddress = normalized
+        showToast("已更新车辆 MAC 地址")
+    }
+
+    private func syncControlStateForSelectedVehicle() {
+        guard let vehicle = selectedVehicle else {
+            control = VehicleControlState()
+            return
+        }
+        let creds = keychain.readCredentials(for: vehicle.id)
+        var next = VehicleControlState(vehicleId: vehicle.id)
+        next.hasKey = creds != nil
+        next.vehicleProtocol = creds?.vehicleProtocol ?? vehicle.vehicleProtocol
+        control = next
+    }
+
+    // MARK: - Key Management (JSON Import/Export & Offline Pairing)
+
+    public func importKeyJSON(_ json: String, forVehicleId vehicleId: String? = nil) {
+        do {
+            let expectedMac = vehicleId.flatMap { id in vehicles.first(where: { $0.id == id })?.macAddress }
+            let parsed = try VehicleKeyCodec.parse(json: json, expectedMac: expectedMac)
+            let targetId = vehicleId ?? parsed.bluetoothMac
+
+            try keychain.saveCredentials(parsed.credentials, for: targetId)
+
+            if let idx = vehicles.firstIndex(where: { $0.id == targetId || $0.macAddress == parsed.bluetoothMac }) {
+                vehicles[idx].macAddress = parsed.bluetoothMac
+                vehicles[idx].brand = parsed.credentials.vehicleProtocol.brand
+                vehicles[idx].vehicleProtocol = parsed.credentials.vehicleProtocol
+                if let importedName = parsed.vehicleName, !importedName.isEmpty, vehicles[idx].name == "未知车辆设备" {
+                    vehicles[idx].name = importedName
+                }
+                selectVehicle(vehicles[idx].id)
+            } else {
+                let vehicle = SavedVehicle(
+                    id: targetId,
+                    name: parsed.vehicleName ?? "\(parsed.credentials.vehicleProtocol.brand.displayName)车辆",
+                    macAddress: parsed.bluetoothMac,
+                    brand: parsed.credentials.vehicleProtocol.brand,
+                    vehicleProtocol: parsed.credentials.vehicleProtocol
+                )
+                vehicles.append(vehicle)
+                selectVehicle(vehicle.id)
+            }
+
+            syncControlStateForSelectedVehicle()
+            showToast("车辆钥匙已安全保存至钥匙串")
+            recordEvent(title: "导入车辆钥匙", detail: "\(parsed.credentials.vehicleProtocol.displayName) · \(parsed.bluetoothMac)", symbol: "key.fill")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func exportKeyDocument(for vehicle: SavedVehicle) throws -> VehicleKeyDocument {
+        guard let creds = keychain.readCredentials(for: vehicle.id) else {
+            throw OpenRideError.invalidState("当前车辆尚未保存钥匙")
+        }
+        let mac = vehicle.macAddress ?? vehicle.id
+        let json = try VehicleKeyCodec.exportJSON(mac: mac, vehicleName: vehicle.name, credentials: creds)
+        return VehicleKeyDocument(content: json)
+    }
+
+    public func saveOfflineCredentials(_ credentials: VehicleCredentials, for vehicleId: String) {
+        do {
+            try keychain.saveCredentials(credentials, for: vehicleId)
+            if let idx = vehicles.firstIndex(where: { $0.id == vehicleId }) {
+                vehicles[idx].brand = credentials.vehicleProtocol.brand
+                vehicles[idx].vehicleProtocol = credentials.vehicleProtocol
+            }
+            syncControlStateForSelectedVehicle()
+            showToast("离线钥匙已保存")
+            recordEvent(title: "保存离线钥匙", detail: credentials.vehicleProtocol.displayName, symbol: "key.horizontal.fill")
+        } catch {
+            showToast(error.localizedDescription)
+        }
+    }
+
+    // MARK: - Proximity Monitoring & Calibration
+
+    private func applyMonitoringState() {
+        monitorTickTask?.cancel()
+        monitorTickTask = nil
+
+        guard settings.monitoringEnabled,
+              let vehicle = selectedVehicle,
+              let peripheralId = vehicle.peripheralIdentifier else {
+            bleManager.stopMonitoring()
+            monitor.isScanning = false
+            monitor.signal = nil
+            monitor.proximity = .waiting
+            return
+        }
+
+        proximityEngine.reconfigure(settings.proximityConfig(for: vehicle.id))
+        bleManager.startMonitoring(peripheralId: peripheralId)
+        monitor.isScanning = (bluetoothState == .poweredOn)
+
+        monitorTickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { break }
+                let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+                let event = self.proximityEngine.tick(now: nowMs)
+                self.monitor.signal = self.proximityEngine.signal
+                self.monitor.proximity = self.proximityEngine.state
+                if event == .lost {
+                    self.monitor.signal = nil
+                }
+            }
+        }
+    }
+
+    private func handleMonitoredRssi(peripheralId: UUID, rssi: Int) {
+        guard let vehicle = selectedVehicle, vehicle.peripheralIdentifier == peripheralId else { return }
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+
+        if isCalibrating {
+            calibrationSamples.add(rssi: rssi, at: nowMs)
+            monitor.calibrationSampleCount = calibrationSamples.count
+            monitor.calibrationRssi = calibrationSamples.median(now: nowMs)
+        }
+
+        let event = proximityEngine.sample(rssi: rssi, now: nowMs)
+        monitor.signal = proximityEngine.signal
+        monitor.proximity = proximityEngine.state
+
+        if event == .away {
+            autoAttemptedForApproach = false
+            return
+        }
+
+        if event == .near,
+           settings.proximityMode != .off,
+           !autoAttemptedForApproach,
+           !control.busy,
+           hasKey(for: vehicle.id) {
+            if let last = lastAutoTriggerAt, Date().timeIntervalSince(last) < Double(settings.cooldownSeconds) {
+                return
+            }
+            autoAttemptedForApproach = true
+            lastAutoTriggerAt = Date()
+            let action: VehicleControlAction = settings.proximityMode == .powerOn ? .powerOn : .unlock
+            recordEvent(title: "触发\(settings.proximityMode.title)", detail: "信号 \(rssi) dBm，正在自动\(action.rawValue)", symbol: "bolt.horizontal.fill")
+            performControl(action, isAutomatic: true)
+        }
+    }
+
+    public func startCalibration() {
+        guard settings.monitoringEnabled, monitor.isScanning else {
+            showToast("请先开启蓝牙感应监测并靠近车辆")
+            return
+        }
+        calibrationSamples.clear()
+        calibrationStartTime = Date()
+        monitor.calibrationRssi = nil
+        monitor.calibrationSampleCount = 0
+        isCalibrating = true
+    }
+
+    public func cancelCalibration() {
+        isCalibrating = false
+        calibrationStartTime = nil
+        calibrationSamples.clear()
+        monitor.calibrationRssi = nil
+        monitor.calibrationSampleCount = 0
+    }
+
+    public func finishCalibration() {
+        guard isCalibrating, let rssi = monitor.calibrationRssi else {
+            showToast("请保持手机静止，等待采集稳定信号")
+            return
+        }
+        var dist = settings.distanceConfig(for: settings.selectedVehicleId)
+        dist.calibrationRssi = rssi
+        settings.perVehicleDistance[settings.selectedVehicleId] = dist
+        cancelCalibration()
+        showToast("距离校准已保存（参考值 \(rssi) dBm）")
+    }
+
+    public func updateDistanceConfig(_ transform: (inout VehicleDistanceConfig) -> Void) {
+        var dist = settings.distanceConfig(for: settings.selectedVehicleId)
+        transform(&dist)
+        settings.perVehicleDistance[settings.selectedVehicleId] = dist
+        proximityEngine.reconfigure(settings.proximityConfig(for: settings.selectedVehicleId))
+    }
+
+    // MARK: - Vehicle Control Actions
+
+    public func cancelVehicleOperation() {
+        bleManager.cancelActiveTransport()
+        control.busy = false
+        control.statusMessage = "已取消操作"
+    }
+
+    public func performControl(_ action: VehicleControlAction, isAutomatic: Bool = false) {
+        guard let vehicle = selectedVehicle else {
+            showToast("请先选择一辆车")
+            return
+        }
+        guard let credentials = keychain.readCredentials(for: vehicle.id) else {
+            showToast("该车辆尚未保存蓝牙钥匙，请先同步账号或导入钥匙")
+            return
+        }
+        guard let peripheralId = vehicle.peripheralIdentifier else {
+            showToast("该车辆尚未关联蓝牙设备，请先在车辆旁扫描并绑定")
+            return
+        }
+        guard !control.busy else { return }
+
+        control.busy = true
+        control.errorMessage = nil
+        control.statusMessage = "正在\(action.rawValue)…"
+
+        if action == .lock || action == .powerOff {
+            proximityEngine.requireDeparture()
+            autoAttemptedForApproach = true
+        }
+
+        let maxAttempts = isAutomatic ? (1 + settings.automaticRetries) : 1
+        let retryDelay = Double(settings.automaticRetrySeconds)
+        let vehicleAddress = vehicle.macAddress
+        let vehicleId = vehicle.id
+        let vehicleName = vehicle.name
+        let ble = self.bleManager
+        let keychainRef = self.keychain
+
+        operationQueue.async { [weak self] in
+            var lastError: String?
+            var finalResult: VehicleDriverResult = .failed
+            var lockedState: Bool?
+            var poweredState: Bool?
+            var alreadyPowered = false
+
+            for attempt in 1...maxAttempts {
+                do {
+                    let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                    let driver = try VehicleDriverFactory.makeDriver(
+                        credentials: credentials,
+                        transport: transport,
+                        allowEnrollment: !isAutomatic,
+                        onKeyEstablished: { updated in
+                            try? keychainRef.saveCredentials(updated, for: vehicleId)
+                        },
+                        vehicleAddress: vehicleAddress
+                    )
+                    defer { driver.close() }
+
+                    try driver.authenticate()
+                    switch action {
+                    case .refresh:
+                        try driver.queryState()
+                        finalResult = .confirmed
+                    case .unlock:
+                        finalResult = driver.unlock()
+                    case .lock:
+                        finalResult = driver.lock()
+                    case .powerOn:
+                        finalResult = driver.power(true)
+                        if let std = driver as? AimaStandardVehicleDriver {
+                            alreadyPowered = std.powerOnAlreadyPowered
+                        }
+                    case .powerOff:
+                        finalResult = driver.power(false)
+                    case .find:
+                        finalResult = driver.find()
+                    }
+                    lockedState = driver.isLocked
+                    poweredState = driver.isPowered
+                    if finalResult == .confirmed || finalResult == .sent {
+                        lastError = nil
+                        break
+                    }
+                } catch {
+                    lastError = error.localizedDescription
+                }
+                if attempt < maxAttempts {
+                    Thread.sleep(forTimeInterval: retryDelay)
+                }
+            }
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.control.busy = false
+                if let lockedState { self.control.locked = lockedState }
+                if let poweredState { self.control.powered = poweredState }
+
+                if let error = lastError {
+                    self.control.errorMessage = error
+                    self.control.statusMessage = nil
+                    self.recordEvent(title: "\(action.rawValue)失败", detail: "\(vehicleName)：\(error)", symbol: "exclamationmark.triangle.fill")
+                } else {
+                    let msg: String
+                    switch finalResult {
+                    case .confirmed:
+                        msg = alreadyPowered ? "车辆已处于上电状态" : "\(action.rawValue)成功"
+                    case .sent:
+                        msg = "已发送\(action.rawValue)指令（待车辆状态确认）"
+                    case .unavailable:
+                        msg = "当前车辆协议不支持\(action.rawValue)"
+                    case .notAuthorized:
+                        msg = "车辆认证未通过，请检查钥匙"
+                    case .failed:
+                        msg = "\(action.rawValue)未完成，请重试"
+                    }
+                    self.control.statusMessage = msg
+                    self.control.errorMessage = (finalResult == .failed || finalResult == .notAuthorized) ? msg : nil
+                    self.recordEvent(
+                        title: "\(action.rawValue)\(finalResult == .confirmed ? "成功" : (finalResult == .sent ? "已发送" : "失败"))",
+                        detail: "\(vehicleName) · \(msg)",
+                        symbol: Self.symbol(for: action)
+                    )
+                }
+            }
+        }
+    }
+
+    public func performFeature(feature: VehicleFeature, value: Int? = nil) {
+        guard let vehicle = selectedVehicle,
+              let credentials = keychain.readCredentials(for: vehicle.id),
+              let peripheralId = vehicle.peripheralIdentifier else {
+            showToast("请先绑定蓝牙车辆并保存钥匙")
+            return
+        }
+        guard !control.busy else { return }
+        control.busy = true
+        control.errorMessage = nil
+        control.statusMessage = value == nil ? "正在读取「\(feature.title)」…" : "正在设置「\(feature.title)」…"
+
+        let ble = self.bleManager
+        let mac = vehicle.macAddress
+        operationQueue.async { [weak self] in
+            do {
+                let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                let driver = try VehicleDriverFactory.makeDriver(credentials: credentials, transport: transport, vehicleAddress: mac)
+                defer { driver.close() }
+                try driver.authenticate()
+
+                let result: FeatureValue
+                if let value {
+                    result = try driver.setFeature(feature, value: value)
+                } else {
+                    result = try driver.readFeature(feature)
+                }
+
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.control.busy = false
+                    self.control.features[feature] = result
+                    let desc = feature.momentary ? "指令已执行" : feature.valueTitle(result.value)
+                    self.control.statusMessage = "\(feature.title)：\(desc)"
+                    self.recordEvent(title: feature.title, detail: desc, symbol: "slider.horizontal.3")
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.control.busy = false
+                    self.control.errorMessage = error.localizedDescription
+                    self.control.statusMessage = nil
+                }
+            }
+        }
+    }
+
+    public func performYadeaQuickSetting(_ setting: YadeaQuickSetting) {
+        guard let vehicle = selectedVehicle,
+              let credentials = keychain.readCredentials(for: vehicle.id),
+              let peripheralId = vehicle.peripheralIdentifier else {
+            showToast("请先绑定蓝牙车辆并保存钥匙")
+            return
+        }
+        guard !control.busy else { return }
+        control.busy = true
+        control.errorMessage = nil
+        control.statusMessage = "正在发送「\(setting.title)」…"
+
+        let ble = self.bleManager
+        let mac = vehicle.macAddress
+        operationQueue.async { [weak self] in
+            do {
+                let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                let driver = try VehicleDriverFactory.makeDriver(credentials: credentials, transport: transport, vehicleAddress: mac)
+                defer { driver.close() }
+                try driver.authenticate()
+
+                if let ttp = driver as? YadeaTtpVehicleDriver {
+                    try ttp.sendQuickSetting(setting)
+                } else if let classic = driver as? YadeaClassicVehicleDriver {
+                    try classic.sendQuickSetting(setting)
+                } else {
+                    throw OpenRideError.unsupported("当前协议不支持该快捷设置")
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.control.busy = false
+                    self.control.statusMessage = "已发送：\(setting.title)"
+                    self.recordEvent(title: setting.title, detail: "雅迪设置指令已发送", symbol: "slider.horizontal.3")
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.control.busy = false
+                    self.control.errorMessage = error.localizedDescription
+                    self.control.statusMessage = nil
+                }
+            }
+        }
+    }
+
+    public func performAimaNfcRead() {
+        runAimaStandardOp(title: "读取 NFC 钥匙") { driver in
+            let nfc = try driver.readNfc()
+            Task { @MainActor [weak self] in
+                self?.control.nfcSettings = nfc
+                self?.control.statusMessage = "已读取 \(nfc.ids.count) 把 NFC 钥匙"
+            }
+        }
+    }
+
+    public func performAimaNfcToggle(_ enabled: Bool) {
+        runAimaStandardOp(title: enabled ? "开启 NFC" : "关闭 NFC") { driver in
+            let nfc = try driver.setNfcEnabled(enabled)
+            Task { @MainActor [weak self] in
+                self?.control.nfcSettings = nfc
+                self?.control.statusMessage = enabled ? "已开启 NFC 功能" : "已关闭 NFC 功能"
+            }
+        }
+    }
+
+    public func performAimaNfcLearn(slot: Int) {
+        control.isLearningNfc = true
+        control.nfcLearningResult = .loading
+        runAimaStandardOp(title: "学习 NFC 卡片（槽位 \(slot)）") { driver in
+            let result = try driver.learnNfc(slot: slot)
+            let updated = try? driver.readNfc()
+            Task { @MainActor [weak self] in
+                self?.control.isLearningNfc = false
+                self?.control.nfcLearningResult = result
+                if let updated { self?.control.nfcSettings = updated }
+                self?.control.statusMessage = result.displayTitle
+            }
+        }
+    }
+
+    public func performAimaNfcDelete(id: String) {
+        runAimaStandardOp(title: "删除 NFC 钥匙") { driver in
+            let nfc = try driver.deleteNfc(id: id)
+            Task { @MainActor [weak self] in
+                self?.control.nfcSettings = nfc
+                self?.control.statusMessage = "已删除 NFC 钥匙 \(id)"
+            }
+        }
+    }
+
+    public func performAimaSoundRead() {
+        runAimaStandardOp(title: "读取音效设置") { driver in
+            let sound = try driver.readSound()
+            Task { @MainActor [weak self] in
+                self?.control.soundSettings = sound
+                self?.control.statusMessage = "已读取车辆音效设置"
+            }
+        }
+    }
+
+    public func performAimaSoundPlay(effectId: Int) {
+        runAimaStandardOp(title: "试听音效") { driver in
+            try driver.playSound(effectId: effectId)
+            Task { @MainActor [weak self] in
+                self?.control.statusMessage = "已播放音效 #\(effectId)"
+            }
+        }
+    }
+
+    private func runAimaStandardOp(title: String, block: @escaping (AimaStandardVehicleDriver) throws -> Void) {
+        guard let vehicle = selectedVehicle,
+              let credentials = keychain.readCredentials(for: vehicle.id),
+              let peripheralId = vehicle.peripheralIdentifier else {
+            showToast("请先绑定蓝牙车辆并保存钥匙")
+            return
+        }
+        guard !control.busy else { return }
+        control.busy = true
+        control.errorMessage = nil
+        control.statusMessage = "正在\(title)…"
+
+        let ble = self.bleManager
+        operationQueue.async { [weak self] in
+            do {
+                let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                let driver = try AimaStandardVehicleDriver(credentials: credentials, transport: transport)
+                defer { driver.close() }
+                try driver.authenticate()
+                try block(driver)
+                Task { @MainActor [weak self] in
+                    self?.control.busy = false
+                }
+            } catch {
+                Task { @MainActor [weak self] in
+                    self?.control.busy = false
+                    self?.control.isLearningNfc = false
+                    self?.control.errorMessage = error.localizedDescription
+                    self?.control.statusMessage = nil
+                }
+            }
+        }
+    }
+
+    /// Executes an action directly for Siri / AppIntents.
+    public func executeIntentAction(_ action: VehicleControlAction) async throws -> String {
+        guard let vehicle = selectedVehicle else {
+            throw OpenRideError.invalidState("请先在 OpenRide 中添加并选择车辆")
+        }
+        guard let credentials = keychain.readCredentials(for: vehicle.id) else {
+            throw OpenRideError.invalidState("当前车辆尚未保存蓝牙钥匙")
+        }
+        guard let peripheralId = vehicle.peripheralIdentifier else {
+            throw OpenRideError.invalidState("请先在 OpenRide 中完成蓝牙设备配对")
+        }
+
+        let ble = self.bleManager
+        let mac = vehicle.macAddress
+        let findWhenPowered = settings.shortcutFindWhenPowered
+
+        return try await withCheckedThrowingContinuation { continuation in
+            operationQueue.async {
+                do {
+                    let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                    let driver = try VehicleDriverFactory.makeDriver(credentials: credentials, transport: transport, vehicleAddress: mac)
+                    defer { driver.close() }
+                    try driver.authenticate()
+
+                    var result: VehicleDriverResult
+                    var message: String
+                    if action == .powerOn && findWhenPowered && driver.isPowered == true {
+                        result = driver.find()
+                        message = "\(vehicle.name)已上电，已鸣笛寻车"
+                    } else {
+                        switch action {
+                        case .powerOn: result = driver.power(true)
+                        case .powerOff: result = driver.power(false)
+                        case .unlock: result = driver.unlock()
+                        case .lock: result = driver.lock()
+                        case .find: result = driver.find()
+                        case .refresh:
+                            try driver.queryState()
+                            result = .confirmed
+                        }
+                        message = result == .confirmed ? "\(vehicle.name)\(action.rawValue)成功" : "已向\(vehicle.name)发送\(action.rawValue)指令"
+                    }
+                    if result == .failed || result == .notAuthorized {
+                        continuation.resume(throwing: OpenRideError.invalidState("\(action.rawValue)未完成"))
+                    } else {
+                        continuation.resume(returning: message)
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func symbol(for action: VehicleControlAction) -> String {
+        switch action {
+        case .powerOn: return "bolt.fill"
+        case .powerOff: return "power"
+        case .unlock: return "lock.open.fill"
+        case .lock: return "lock.fill"
+        case .find: return "speaker.wave.2.fill"
+        case .refresh: return "arrow.clockwise"
+        }
+    }
+
+    // MARK: - Demo Mode
+
+    public func startDemo() {
+        demoTask?.cancel()
+        let session = DemoSession(
+            config: settings.proximityConfig(for: settings.selectedVehicleId),
+            cooldownMs: Int64(settings.cooldownSeconds) * 1000
+        )
+        demoSession = session
+        demo = DemoModeState(active: true, locked: true, autoUnlock: false, inputRssi: -90, signal: nil, proximity: .waiting)
+
+        demoTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, let session = self.demoSession else { break }
+                let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+                let outcome = session.sample(rssi: self.demo.inputRssi, now: nowMs)
+                if outcome == .confirmed {
+                    self.recordEvent(title: "感应解锁成功", detail: "模拟车辆已确认解锁", demo: true, symbol: "flask.fill")
+                }
+                self.demo.locked = session.locked
+                self.demo.proximity = session.state
+                self.demo.signal = session.signal
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
+    }
+
+    public func endDemo() {
+        demoTask?.cancel()
+        demoTask = nil
+        demoSession = nil
+        demo = DemoModeState()
+    }
+
+    public func setDemoRssi(_ value: Int) {
+        guard demo.active else { return }
+        demo.inputRssi = min(-35, max(-100, value))
+    }
+
+    public func setDemoAutoUnlock(_ enabled: Bool) {
+        demoSession?.autoUnlock = enabled
+        demo.autoUnlock = enabled
+    }
+
+    public func toggleDemoLock() {
+        guard let session = demoSession else { return }
+        if session.locked {
+            _ = session.unlock()
+            recordEvent(title: "手动解锁", detail: "模拟车辆已确认解锁", demo: true, symbol: "lock.open.fill")
+        } else {
+            session.lock()
+            recordEvent(title: "手动锁车", detail: "模拟车辆已锁定", demo: true, symbol: "lock.fill")
+        }
+        demo.locked = session.locked
+        demo.proximity = session.state
+        demo.signal = session.signal
+    }
+
+    // MARK: - Cloud Account Operations
+
+    private func restoreCloudSessions() {
+        for brand in VehicleBrand.allCases {
+            guard let saved = keychain.readCloudSession(for: brand) else { continue }
+            cloudSessions[brand] = saved
+            var state = cloudAccounts[brand] ?? CloudAccountState()
+            state.loggedIn = true
+            state.accountDisplay = CloudMacNormalizer.maskedPhone(saved["phone"] ?? "")
+            cloudAccounts[brand] = state
+            Task { await syncCloudVehicles(brand: brand, refresh: false) }
+        }
+    }
+
+    public func sendCloudCode(brand: VehicleBrand, phone: String, isRegistration: Bool = false) async {
+        guard let client = cloudClients[brand] else { return }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        if let retryAt = state.codeRetryAt, retryAt > Date() {
+            state.errorMessage = "请稍后再获取验证码"
+            cloudAccounts[brand] = state
+            return
+        }
+        state.busy = true
+        state.errorMessage = nil
+        state.infoMessage = nil
+        state.captchaChallenge = nil
+        cloudAccounts[brand] = state
+        pendingAuth[brand] = .sms(phone: phone, registration: isRegistration)
+
+        do {
+            if isRegistration {
+                try await client.sendRegistrationCode(phone: phone)
+            } else {
+                try await client.sendCode(phone: phone)
+            }
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.codeRetryAt = Date().addingTimeInterval(TimeInterval(client.smsRetrySeconds))
+            updated.infoMessage = "短信验证码已发送"
+            cloudAccounts[brand] = updated
+            pendingAuth.removeValue(forKey: brand)
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "无法发送验证码，请检查网络后重试"
+            cloudAccounts[brand] = updated
+        }
+    }
+
+    public func submitCloudCaptcha(brand: VehicleBrand, verifyParam: String) async -> Bool {
+        guard let client = cloudClients[brand],
+              let challenge = cloudAccounts[brand]?.captchaChallenge else {
+            return false
+        }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = true
+        state.errorMessage = nil
+        cloudAccounts[brand] = state
+
+        do {
+            let accepted = try await client.verifyCaptcha(challenge: challenge, verifyParam: verifyParam)
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            if accepted {
+                updated.captchaChallenge = nil
+                cloudAccounts[brand] = updated
+                if let pending = pendingAuth[brand] {
+                    switch pending {
+                    case .sms(let phone, let reg):
+                        await sendCloudCode(brand: brand, phone: phone, isRegistration: reg)
+                    case .login(let phone, let code):
+                        await loginCloud(brand: brand, phone: phone, code: code)
+                    case .register(let phone, let code, let password):
+                        await registerCloud(brand: brand, phone: phone, code: code, password: password)
+                    }
+                }
+            } else {
+                updated.errorMessage = "安全验证未通过，请重试"
+                cloudAccounts[brand] = updated
+            }
+            return accepted
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+            return false
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "安全验证失败，请重试"
+            cloudAccounts[brand] = updated
+            return false
+        }
+    }
+
+    public func cancelCloudCaptcha(brand: VehicleBrand) {
+        pendingAuth.removeValue(forKey: brand)
+        cloudAccounts[brand]?.captchaChallenge = nil
+    }
+
+    public func loginCloud(brand: VehicleBrand, phone: String, code: String) async {
+        guard let client = cloudClients[brand] else { return }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = true
+        state.errorMessage = nil
+        state.infoMessage = nil
+        cloudAccounts[brand] = state
+        pendingAuth[brand] = .login(phone: phone, code: code)
+
+        do {
+            let session = try await client.login(phone: phone, code: code)
+            try keychain.saveCloudSession(session, for: brand)
+            cloudSessions[brand] = session
+            pendingAuth.removeValue(forKey: brand)
+
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.loggedIn = true
+            updated.accountDisplay = CloudMacNormalizer.maskedPhone(phone)
+            updated.busy = false
+            cloudAccounts[brand] = updated
+            await syncCloudVehicles(brand: brand, refresh: false)
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "登录失败，请稍后重试"
+            cloudAccounts[brand] = updated
+        }
+    }
+
+    public func registerCloud(brand: VehicleBrand, phone: String, code: String, password: String) async {
+        guard let client = cloudClients[brand] else { return }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = true
+        state.errorMessage = nil
+        state.infoMessage = nil
+        state.registrationCompleted = false
+        cloudAccounts[brand] = state
+        pendingAuth[brand] = .register(phone: phone, code: code, password: password)
+
+        do {
+            if let session = try await client.register(phone: phone, code: code, password: password) {
+                try keychain.saveCloudSession(session, for: brand)
+                cloudSessions[brand] = session
+                var updated = cloudAccounts[brand] ?? CloudAccountState()
+                updated.loggedIn = true
+                updated.accountDisplay = CloudMacNormalizer.maskedPhone(phone)
+                updated.busy = false
+                cloudAccounts[brand] = updated
+                await syncCloudVehicles(brand: brand, refresh: false)
+            } else {
+                var updated = cloudAccounts[brand] ?? CloudAccountState()
+                updated.busy = false
+                updated.registrationCompleted = true
+                updated.infoMessage = "注册成功，请切换到登录模式获取登录验证码"
+                cloudAccounts[brand] = updated
+            }
+            pendingAuth.removeValue(forKey: brand)
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "注册失败，请稍后重试"
+            cloudAccounts[brand] = updated
+        }
+    }
+
+    public func syncCloudVehicles(brand: VehicleBrand, refresh: Bool) async {
+        guard let client = cloudClients[brand], var session = cloudSessions[brand] else { return }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = true
+        state.errorMessage = nil
+        cloudAccounts[brand] = state
+
+        do {
+            let grants = try await client.fetchVehicles(session: &session, refresh: refresh)
+            cloudSessions[brand] = session
+            try? keychain.saveCloudSession(session, for: brand)
+
+            var savedCount = 0
+            var selectedProtos: [String: VehicleProtocol] = [:]
+            for grant in grants {
+                guard !grant.macAddress.isEmpty else { continue }
+                if let creds = grant.credentials {
+                    let merged = mergeCredentials(existing: keychain.readCredentials(for: grant.macAddress), incoming: creds)
+                    try? keychain.saveCredentials(merged, for: grant.macAddress)
+                    selectedProtos[grant.id] = merged.vehicleProtocol
+                    savedCount += 1
+
+                    if let idx = vehicles.firstIndex(where: { $0.id == grant.macAddress || $0.macAddress == grant.macAddress }) {
+                        vehicles[idx].name = grant.name
+                        vehicles[idx].brand = brand
+                        vehicles[idx].vehicleProtocol = merged.vehicleProtocol
+                    } else {
+                        let newVehicle = SavedVehicle(
+                            id: grant.macAddress,
+                            name: grant.name,
+                            macAddress: grant.macAddress,
+                            brand: brand,
+                            vehicleProtocol: merged.vehicleProtocol
+                        )
+                        vehicles.append(newVehicle)
+                        if settings.selectedVehicleId.isEmpty {
+                            selectVehicle(newVehicle.id)
+                        }
+                    }
+                }
+            }
+
+            syncControlStateForSelectedVehicle()
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.vehicles = grants
+            updated.selectedProtocols = selectedProtos
+            updated.infoMessage = grants.isEmpty ? "账号下暂无绑定车辆" : "已同步 \(grants.count) 辆车（保存 \(savedCount) 把钥匙）"
+            cloudAccounts[brand] = updated
+            recordEvent(title: "同步\(brand.cloudTitle)", detail: updated.infoMessage ?? "", symbol: "arrow.triangle.2.circlepath")
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "同步车辆失败，请稍后重试"
+            cloudAccounts[brand] = updated
+        }
+    }
+
+    public func chooseCloudProtocol(brand: VehicleBrand, grantId: String, protocol vehicleProtocol: VehicleProtocol) {
+        guard let grant = cloudAccounts[brand]?.vehicles.first(where: { $0.id == grantId }),
+              let creds = grant.protocolOptions[vehicleProtocol],
+              !grant.macAddress.isEmpty else { return }
+        let merged = mergeCredentials(existing: keychain.readCredentials(for: grant.macAddress), incoming: creds)
+        try? keychain.saveCredentials(merged, for: grant.macAddress)
+        cloudAccounts[brand]?.selectedProtocols[grantId] = vehicleProtocol
+        if let idx = vehicles.firstIndex(where: { $0.id == grant.macAddress || $0.macAddress == grant.macAddress }) {
+            vehicles[idx].vehicleProtocol = vehicleProtocol
+        }
+        syncControlStateForSelectedVehicle()
+        showToast("已切换协议为 \(vehicleProtocol.displayName)")
+    }
+
+    public func prepareCloudBinding(brand: VehicleBrand, code: String) async {
+        guard let client = cloudClients[brand], var session = cloudSessions[brand] else { return }
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = true
+        state.errorMessage = nil
+        cloudAccounts[brand] = state
+
+        do {
+            let plan = try await client.prepareBinding(session: &session, code: code.trimmingCharacters(in: .whitespacesAndNewlines))
+            cloudSessions[brand] = session
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.bindingPlan = plan
+            cloudAccounts[brand] = updated
+        } catch let error as CloudClientError {
+            handleCloudError(error, brand: brand)
+        } catch {
+            var updated = cloudAccounts[brand] ?? CloudAccountState()
+            updated.busy = false
+            updated.errorMessage = "查询车辆信息失败"
+            cloudAccounts[brand] = updated
+        }
+    }
+
+    public func cancelCloudBinding(brand: VehicleBrand) {
+        cloudAccounts[brand]?.bindingPlan = nil
+    }
+
+    public func logoutCloud(brand: VehicleBrand) {
+        keychain.deleteCloudSession(for: brand)
+        cloudSessions.removeValue(forKey: brand)
+        pendingAuth.removeValue(forKey: brand)
+        cloudAccounts[brand] = CloudAccountState(infoMessage: "已退出账号，本机已保存的钥匙仍可离线使用")
+    }
+
+    private func mergeCredentials(existing: VehicleCredentials?, incoming: VehicleCredentials) -> VehicleCredentials {
+        if incoming.k1 == nil, let k0 = incoming.k0,
+           let existing, existing.vehicleProtocol == incoming.vehicleProtocol,
+           existing.k0?.caseInsensitiveCompare(k0) == .orderedSame,
+           let existingK1 = existing.k1,
+           let merged = try? VehicleCredentials(
+               protocol: incoming.vehicleProtocol,
+               userId: incoming.userId,
+               bluetoothKey: incoming.bluetoothKey,
+               k0: k0,
+               k1: existingK1,
+               bindingType: incoming.bindingType
+           ) {
+            return merged
+        }
+        return incoming
+    }
+
+    private func handleCloudError(_ error: CloudClientError, brand: VehicleBrand) {
+        var state = cloudAccounts[brand] ?? CloudAccountState()
+        state.busy = false
+        switch error {
+        case .captchaRequired(let challenge):
+            state.captchaChallenge = challenge
+            state.infoMessage = "请先完成安全验证"
+        case .failure(let message, let requiresLogin, let retryAfterSeconds):
+            state.errorMessage = message
+            if let seconds = retryAfterSeconds {
+                state.codeRetryAt = Date().addingTimeInterval(TimeInterval(seconds))
+            }
+            if requiresLogin {
+                keychain.deleteCloudSession(for: brand)
+                cloudSessions.removeValue(forKey: brand)
+                state.loggedIn = false
+                state.accountDisplay = ""
+                state.vehicles = []
+                state.bindingPlan = nil
+            }
+        }
+        cloudAccounts[brand] = state
+    }
+}
