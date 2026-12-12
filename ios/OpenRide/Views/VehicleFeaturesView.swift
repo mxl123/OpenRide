@@ -5,6 +5,7 @@ struct VehicleFeaturesView: View {
     @Environment(AppStore.self) private var store
     let vehicle: SavedVehicle
 
+    @State private var search = ""
     @State private var editingFeature: VehicleFeature?
     @State private var selectedSoundEffectId: Int = 0
     @State private var showFactoryResetConfirm = false
@@ -19,6 +20,10 @@ struct VehicleFeaturesView: View {
 
     var body: some View {
         Form {
+            if search.isEmpty {
+                RideSummary(symbol: "scooter", title: vehicle.name,
+                            detail: vehicle.peripheralIdentifier == nil ? "请先关联蓝牙设备" : (vehicleProtocol?.displayName ?? "等待配置协议"))
+            }
             if store.control.busy {
                 Section {
                     HStack(spacing: 10) {
@@ -41,9 +46,17 @@ struct VehicleFeaturesView: View {
             }
 
             if let proto = vehicleProtocol {
+                let groups = filteredGroups(for: proto)
+                let standard = proto == .standard || proto == .standard21
+                let showNFC = standard && matches("爱玛 NFC 管理 钥匙 卡片")
+                let showSound = standard && matches("车辆音效 音量 试听")
+                let quickSettings = filteredQuickSettings(for: proto)
+
+                if !search.isEmpty && groups.isEmpty && !showNFC && !showSound && quickSettings.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                }
                 ForEach(FeatureGroup.allCases) { group in
-                    let features = VehicleFeature.allCases.filter { $0.group == group && $0.supports(proto) }
-                    if !features.isEmpty {
+                    if let features = groups[group] {
                         Section {
                             ForEach(features) { feature in
                                 featureRow(feature: feature, proto: proto)
@@ -54,14 +67,9 @@ struct VehicleFeaturesView: View {
                     }
                 }
 
-                if proto == .standard || proto == .standard21 {
-                    aimaNfcSection
-                    aimaSoundSection
-                }
-
-                if proto == .yadeaTtp || proto == .yadeaClassic {
-                    yadeaQuickSettingsSection(proto: proto)
-                }
+                if showNFC { aimaNfcSection }
+                if showSound { aimaSoundSection }
+                if !quickSettings.isEmpty { yadeaQuickSettingsSection(quickSettings) }
             } else {
                 Section {
                     ContentUnavailableView(
@@ -73,6 +81,7 @@ struct VehicleFeaturesView: View {
             }
         }
         .navigationTitle("车辆功能与设置")
+        .searchable(text: $search, prompt: "搜索车辆功能")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editingFeature) { feature in
             if let proto = vehicleProtocol {
@@ -93,45 +102,64 @@ struct VehicleFeaturesView: View {
         }
     }
 
-    @ViewBuilder
-    private func featureRow(feature: VehicleFeature, proto: VehicleProtocol) -> some View {
-        let confirmed = store.control.features[feature]
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(feature.title)
-                    .font(.body)
-                Text(statusText(for: feature, value: confirmed, brand: proto.brand))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            if feature.momentary {
-                Button(feature == .factoryReset ? "重置" : "执行") {
-                    if feature == .factoryReset {
-                        showFactoryResetConfirm = true
-                    } else {
-                        store.performFeature(feature: feature, value: 1)
-                    }
-                }
-                .buttonStyle(.bordered)
-                .tint(feature == .factoryReset ? .red : .accentColor)
-                .controlSize(.small)
-                .disabled(!isEnabled)
-            } else {
-                Button("设置") {
-                    editingFeature = feature
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!isEnabled)
-            }
+    private static let featuresByProtocol = Dictionary(uniqueKeysWithValues: VehicleProtocol.allCases.map { proto in
+        (proto, Dictionary(grouping: VehicleFeature.allCases.filter { $0.supports(proto) }, by: \.group))
+    })
+
+    private func matches(_ title: String) -> Bool {
+        search.isEmpty || title.localizedStandardContains(search)
+    }
+
+    private func filteredGroups(for proto: VehicleProtocol) -> [FeatureGroup: [VehicleFeature]] {
+        let groups = Self.featuresByProtocol[proto] ?? [:]
+        guard !search.isEmpty else { return groups }
+        return groups.compactMapValues { features in
+            let results = features.filter { matches($0.title) || matches($0.group.title) }
+            return results.isEmpty ? nil : results
         }
     }
 
-    private func statusText(for feature: VehicleFeature, value: FeatureValue?, brand: VehicleBrand) -> String {
-        guard let value else {
-            return feature.momentary ? "等待操作" : "未读取"
+    private func featureRow(feature: VehicleFeature, proto: VehicleProtocol) -> some View {
+        let confirmed = store.control.features[feature]
+        let reset = feature == .factoryReset
+        let label = HStack(spacing: 12) {
+            Text(feature.title)
+                .foregroundStyle(reset ? Color.red : Color.primary)
+            Spacer(minLength: 0)
+            if let confirmed {
+                Text(statusText(for: feature, value: confirmed, brand: proto.brand))
+                    .font(.footnote)
+                    .foregroundStyle(Color.rideDetail)
+                    .multilineTextAlignment(.trailing)
+            }
         }
+        return HStack {
+            if feature.momentary {
+                label
+                Button(reset ? "重置" : "执行", role: reset ? .destructive : nil) {
+                    if reset { showFactoryResetConfirm = true }
+                    else { store.performFeature(feature: feature, value: 1) }
+                }
+                .buttonStyle(.bordered)
+                .tint(reset ? .red : .rideBlue)
+                .controlSize(.regular)
+            } else {
+                Button { editingFeature = feature } label: {
+                    HStack {
+                        label
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+            }
+        }
+        .frame(minHeight: 34)
+        .disabled(!isEnabled)
+    }
+
+    private func statusText(for feature: VehicleFeature, value: FeatureValue, brand: VehicleBrand) -> String {
         if feature.momentary {
             return brand == .yadea ? "已发送指令" : "车辆已确认"
         }
@@ -227,11 +255,15 @@ struct VehicleFeaturesView: View {
         }
     }
 
-    private func yadeaQuickSettingsSection(proto: VehicleProtocol) -> some View {
-        let items = YadeaQuickSetting.allCases.filter {
-            proto == .yadeaClassic ? $0.isClassicOnly : !$0.isClassicOnly
+    private func filteredQuickSettings(for proto: VehicleProtocol) -> [YadeaQuickSetting] {
+        guard proto == .yadeaTtp || proto == .yadeaClassic else { return [] }
+        return YadeaQuickSetting.allCases.filter {
+            $0.isClassicOnly == (proto == .yadeaClassic) && (matches($0.title) || matches("雅迪扩展设置"))
         }
-        return Section {
+    }
+
+    private func yadeaQuickSettingsSection(_ items: [YadeaQuickSetting]) -> some View {
+        Section {
             ForEach(items) { item in
                 Button {
                     store.performYadeaQuickSetting(item)

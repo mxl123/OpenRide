@@ -36,8 +36,9 @@ public final class AppStore {
 
     // MARK: - Live Runtime State
     public var bluetoothState: CBManagerState = .unknown
-    public var discoveredPeripherals: [DiscoveredPeripheral] = []
-    public var isDiscoveryScanning: Bool = false
+    public private(set) var discoveryResults = DiscoveryResults()
+    private var discoverySession: UUID?
+    public var isDiscoveryScanning: Bool { discoverySession != nil }
     public var control = VehicleControlState()
     public var monitor = MonitorState()
     public var isCalibrating: Bool = false
@@ -236,9 +237,10 @@ public final class AppStore {
             }
         }
 
-        bleManager.onDiscoveredPeripheral = { [weak self] peripheral in
+        bleManager.onDiscoveryResults = { [weak self] session, results in
             Task { @MainActor in
-                self?.upsertDiscovered(peripheral)
+                guard let self, self.discoverySession == session else { return }
+                self.discoveryResults = results
             }
         }
 
@@ -387,28 +389,17 @@ public final class AppStore {
         }
     }
 
-    private func upsertDiscovered(_ item: DiscoveredPeripheral) {
-        if let idx = discoveredPeripherals.firstIndex(where: { $0.id == item.id }) {
-            discoveredPeripherals[idx] = item
-        } else {
-            discoveredPeripherals.append(item)
-        }
-        discoveredPeripherals.sort { lhs, rhs in
-            if lhs.isLikelyVehicle != rhs.isLikelyVehicle {
-                return lhs.isLikelyVehicle && !rhs.isLikelyVehicle
-            }
-            return lhs.rssi > rhs.rssi
-        }
-    }
-
     public func startDiscoveryScan() {
-        discoveredPeripherals.removeAll()
-        isDiscoveryScanning = true
-        bleManager.startDiscoveryScan()
+        let session = UUID()
+        discoverySession = session
+        discoveryResults = DiscoveryResults()
+        bleManager.startDiscoveryScan(session: session)
     }
 
-    public func stopDiscoveryScan() {
-        isDiscoveryScanning = false
+    public func stopDiscoveryScan(keepResults: Bool = false) {
+        if !keepResults { discoveryResults = DiscoveryResults() }
+        guard isDiscoveryScanning else { return }
+        discoverySession = nil
         bleManager.stopDiscoveryScan()
     }
 
@@ -774,6 +765,7 @@ public final class AppStore {
         bleManager.cancelActiveTransport()
         endControlBackgroundTask()
         controlOperationID = nil
+        control.activeAction = nil
         control.busy = false
         control.statusMessage = "已取消操作"
     }
@@ -795,6 +787,7 @@ public final class AppStore {
 
         let operationID = UUID()
         controlOperationID = operationID
+        control.activeAction = action
         control.busy = true
         control.errorMessage = nil
         control.statusMessage = "正在\(action.rawValue)…"
@@ -817,6 +810,7 @@ public final class AppStore {
             var finalResult: VehicleDriverResult = .failed
             var lockedState: Bool?
             var poweredState: Bool?
+            var readAt: Date?
             var alreadyPowered = false
             var skipped: String?
 
@@ -877,6 +871,7 @@ public final class AppStore {
                         if skipped != nil {
                             lockedState = driver.isLocked
                             poweredState = driver.isPowered
+                            readAt = Date()
                             break
                         }
                     }
@@ -900,6 +895,7 @@ public final class AppStore {
                     }
                     lockedState = driver.isLocked
                     poweredState = driver.isPowered
+                    readAt = Date()
                     if finalResult == .confirmed || finalResult == .sent {
                         lastError = nil
                         break
@@ -916,11 +912,14 @@ public final class AppStore {
                 guard let self, self.controlOperationID == operationID else { return }
                 self.controlOperationID = nil
                 self.endControlBackgroundTask()
-                let isCurrent = self.control.vehicleId == vehicleId
+                let isCurrent = self.control.vehicleId == vehicleId && self.control.activeAction == action
                 if isCurrent {
+                    self.control.activeAction = nil
                     self.control.busy = false
-                    if let lockedState { self.control.locked = lockedState }
-                    if let poweredState { self.control.powered = poweredState }
+                    if let readAt {
+                        self.control.applyReadings(locked: lockedState, powered: poweredState, action: action,
+                                                   result: finalResult, at: readAt)
+                    }
                 }
 
                 if let skipped {
@@ -1216,7 +1215,7 @@ public final class AppStore {
         return message
     }
 
-    private static func symbol(for action: VehicleControlAction) -> String {
+    static func symbol(for action: VehicleControlAction) -> String {
         switch action {
         case .powerOn: return "bolt.fill"
         case .powerOff: return "power"

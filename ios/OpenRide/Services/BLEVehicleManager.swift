@@ -57,7 +57,7 @@ public final class BLEVehicleManager: NSObject {
     private var peripheralsById: [UUID: CBPeripheral] = [:]
 
     public var onBluetoothStateChanged: ((CBManagerState) -> Void)?
-    public var onDiscoveredPeripheral: ((DiscoveredPeripheral) -> Void)?
+    public var onDiscoveryResults: ((UUID, DiscoveryResults) -> Void)?
     public enum RSSISource { case advertisement, connected }
     public var onMonitoredRssi: ((UUID, Int, RSSISource) -> Void)?
     public var onMonitoringConnected: ((UUID) -> Void)?
@@ -68,7 +68,10 @@ public final class BLEVehicleManager: NSObject {
 
     private var monitoredPeripheralId: UUID?
     private var monitoredServiceUUIDs: [CBUUID] = []
-    private var isDiscoveryScanning = false
+    private var discoverySession: UUID?
+    private var isDiscoveryScanning: Bool { discoverySession != nil }
+    private var discoveryBuffer = DiscoveryBuffer()
+    private var updateScheduled = false
     private var isMonitoringScanning = false
     private var isBackgroundMode = false
     private var controlBusy = false
@@ -93,10 +96,12 @@ public final class BLEVehicleManager: NSObject {
         central.state
     }
 
-    public func startDiscoveryScan() {
+    public func startDiscoveryScan(session: UUID) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.isDiscoveryScanning = true
+            self.discoverySession = session
+            self.discoveryBuffer = DiscoveryBuffer()
+            self.updateScheduled = false
             self.updateMonitoringStrategy()
         }
     }
@@ -104,8 +109,21 @@ public final class BLEVehicleManager: NSObject {
     public func stopDiscoveryScan() {
         queue.async { [weak self] in
             guard let self else { return }
-            self.isDiscoveryScanning = false
+            self.discoverySession = nil
+            self.discoveryBuffer = DiscoveryBuffer()
             self.updateMonitoringStrategy()
+        }
+    }
+
+    // Coalesce only the visible device list. Proximity samples bypass this buffer.
+    private func enqueueDiscovery(_ item: DiscoveredPeripheral, session: UUID) {
+        discoveryBuffer.update(item)
+        guard !updateScheduled else { return }
+        updateScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
+            guard let self, self.discoverySession == session else { return }
+            self.updateScheduled = false
+            self.onDiscoveryResults?(session, self.discoveryBuffer.snapshot())
         }
     }
 
@@ -414,17 +432,17 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
             }
         }
 
-        if isDiscoveryScanning {
+        if let session = discoverySession {
             let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
                 ?? peripheral.name
                 ?? ""
-            let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
-            let inferredMac = Self.inferMacAddress(from: mfgData)
             let isLikely = Self.looksLikeVehicle(name: localName, serviceUUIDs: serviceUUIDs)
 
             // Skip unnamed devices that don't advertise any known vehicle services
             guard !localName.isEmpty || isLikely else { return }
 
+            let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
+            let inferredMac = Self.inferMacAddress(from: mfgData)
             let discovered = DiscoveredPeripheral(
                 id: peripheral.identifier,
                 name: localName.isEmpty ? "未知车辆设备" : localName,
@@ -434,7 +452,7 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
                 isLikelyVehicle: isLikely,
                 lastSeen: Date()
             )
-            onDiscoveredPeripheral?(discovered)
+            enqueueDiscovery(discovered, session: session)
         }
     }
 

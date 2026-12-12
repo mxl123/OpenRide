@@ -15,6 +15,7 @@ ios/.build/
 ios/OpenRideCore/.build/
 ios/OpenRide.xcodeproj/
 *.xcuserdata/
+xcuserdata/
 DerivedData/
 .DS_Store
 

@@ -21,12 +21,31 @@ struct VehicleKeyDetailView: View {
         store.vehicles.first(where: { $0.id == vehicle.id }) ?? vehicle
     }
 
-    private var savedCredentials: VehicleCredentials? {
-        store.credentials(for: currentVehicle.id)
+    // The view only needs metadata. Avoid re-reading the keychain on each keystroke.
+    private struct KeySummary {
+        let protocolName: String
+        let hasOwnerKey: Bool
+        let hasFactoryKey: Bool
+    }
+    @State private var keySummary: KeySummary?
+
+    private func refreshKeySummary() {
+        keySummary = store.credentials(for: currentVehicle.id).map {
+            KeySummary(protocolName: $0.vehicleProtocol.displayName, hasOwnerKey: $0.k1 != nil, hasFactoryKey: $0.k0 != nil)
+        }
     }
 
     var body: some View {
+        let paired = currentVehicle.peripheralIdentifier != nil
         Form {
+            Section {
+                RideSummary(symbol: paired ? "checkmark.shield.fill" : "antenna.radiowaves.left.and.right",
+                            title: currentVehicle.name, detail: paired ? "蓝牙设备已关联" : "尚未关联蓝牙设备",
+                            color: paired ? .rideGreen : .rideBlue)
+                Button(action: onScanPair) {
+                    Label(paired ? "重新关联蓝牙设备" : "扫描并关联蓝牙设备", systemImage: "dot.radiowaves.left.and.right")
+                }
+            }
             Section("车辆信息") {
                 HStack {
                     Text("车辆名称")
@@ -48,40 +67,17 @@ struct VehicleKeyDetailView: View {
                             store.updateVehicleMac(currentVehicle.id, mac: editedMac)
                         }
                 }
-
-                LabeledContent("蓝牙设备配对") {
-                    if currentVehicle.peripheralIdentifier != nil {
-                        Label("已关联", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("未关联")
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Button {
-                    onScanPair()
-                } label: {
-                    Label(currentVehicle.peripheralIdentifier == nil ? "扫描并关联蓝牙设备" : "重新扫描关联蓝牙", systemImage: "antenna.radiowaves.left.and.right")
-                }
             }
 
             Section {
-                LabeledContent("钥匙状态") {
-                    if savedCredentials != nil {
-                        Label("已加密保存", systemImage: "lock.shield.fill")
-                            .foregroundStyle(.green)
-                    } else {
-                        Text("未保存")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if let creds = savedCredentials {
-                    LabeledContent("蓝牙协议", value: creds.vehicleProtocol.displayName)
-                    if creds.k1 != nil {
+                RideSummary(symbol: "key.horizontal.fill",
+                            title: keySummary == nil ? "未保存钥匙" : "钥匙已加密保存",
+                            detail: keySummary?.protocolName ?? "可同步官方账号或导入钥匙文件",
+                            color: keySummary == nil ? .rideBlue : .rideGreen)
+                if let keySummary {
+                    if keySummary.hasOwnerKey {
                         LabeledContent("车主密钥 K1", value: "已建立")
-                    } else if creds.k0 != nil {
+                    } else if keySummary.hasFactoryKey {
                         LabeledContent("出厂密钥 K0", value: "待首次连接派生 K1")
                     }
                 }
@@ -89,12 +85,12 @@ struct VehicleKeyDetailView: View {
                 Button {
                     showOfflinePairSheet = true
                 } label: {
-                    Label("手动配置 / 离线配对钥匙", systemImage: "key.horizontal")
+                    Label("手动配置离线钥匙", systemImage: "key.horizontal")
                 }
             } header: {
                 Text("蓝牙钥匙与协议")
             } footer: {
-                Text("钥匙使用 iOS 系统钥匙串加密保存，与 OpenRide Android JSON 钥匙格式完全互通。")
+                Text("本机钥匙保存在系统钥匙串中。请妥善保管导出的 JSON 文件。")
             }
 
             Section("导入与导出") {
@@ -114,7 +110,7 @@ struct VehicleKeyDetailView: View {
                 } label: {
                     Label("导出当前车辆 JSON 钥匙", systemImage: "square.and.arrow.up")
                 }
-                .disabled(savedCredentials == nil)
+                .disabled(keySummary == nil)
             }
 
             Section {
@@ -132,6 +128,7 @@ struct VehicleKeyDetailView: View {
         .navigationTitle("钥匙与配对")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            refreshKeySummary()
             editedName = currentVehicle.name
             editedMac = currentVehicle.macAddress ?? ""
         }
@@ -140,7 +137,10 @@ struct VehicleKeyDetailView: View {
                 store.renameVehicle(currentVehicle.id, newName: editedName)
             }
         }
-        .sheet(isPresented: $showOfflinePairSheet) {
+        .onChange(of: store.control.busy) { _, busy in
+            if !busy { refreshKeySummary() }
+        }
+        .sheet(isPresented: $showOfflinePairSheet, onDismiss: refreshKeySummary) {
             OfflineKeyConfigSheet(vehicle: currentVehicle)
         }
         .fileImporter(
@@ -155,6 +155,7 @@ struct VehicleKeyDetailView: View {
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
                 if let text = try? String(contentsOf: url, encoding: .utf8) {
                     store.importKeyJSON(text, forVehicleId: currentVehicle.id)
+                    refreshKeySummary()
                 } else {
                     store.showToast("无法读取钥匙文件")
                 }

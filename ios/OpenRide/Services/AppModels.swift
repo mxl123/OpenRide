@@ -189,25 +189,6 @@ public struct RideEvent: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
-public struct DiscoveredPeripheral: Identifiable, Equatable, Sendable {
-    public let id: UUID
-    public let name: String
-    public let rssi: Int
-    public let inferredMac: String?
-    public let advertisedServiceUUIDs: [String]
-    public let isLikelyVehicle: Bool
-    public let lastSeen: Date
-
-    public var signalBars: Int {
-        switch rssi {
-        case (-55)...0: return 4
-        case (-68)..<(-55): return 3
-        case (-80)..<(-68): return 2
-        default: return 1
-        }
-    }
-}
-
 public enum VehicleControlAction: String, Sendable {
     case refresh = "读取状态"
     case powerOn = "上电"
@@ -217,13 +198,22 @@ public enum VehicleControlAction: String, Sendable {
     case find = "鸣笛寻车"
 }
 
+public struct VehicleStatusReading: Equatable {
+    public let value: Bool
+    public let updatedAt: Date
+
+    var expiresAt: Date { updatedAt.addingTimeInterval(60) }
+    func isCurrent(at date: Date) -> Bool { updatedAt <= date && date < expiresAt }
+}
+
 public struct VehicleControlState: Equatable {
     public var vehicleId: String = ""
     public var hasKey: Bool = false
     public var busy: Bool = false
     public var connected: Bool = false
-    public var locked: Bool?
-    public var powered: Bool?
+    public var activeAction: VehicleControlAction?
+    public var lockStatus: VehicleStatusReading?
+    public var powerStatus: VehicleStatusReading?
     public var vehicleProtocol: VehicleProtocol?
     public var statusMessage: String?
     public var errorMessage: String?
@@ -235,6 +225,18 @@ public struct VehicleControlState: Equatable {
 
     public init(vehicleId: String = "") {
         self.vehicleId = vehicleId
+    }
+
+    // A partial response must not refresh the timestamp of the other state.
+    mutating func applyReadings(locked: Bool?, powered: Bool?, action: VehicleControlAction,
+                                result: VehicleDriverResult, at date: Date) {
+        let completed = result == .confirmed || result == .sent
+        if locked != nil || (completed && [.refresh, .lock, .unlock].contains(action)) {
+            lockStatus = locked.map { VehicleStatusReading(value: $0, updatedAt: date) }
+        }
+        if powered != nil || (completed && [.refresh, .powerOn, .powerOff].contains(action)) {
+            powerStatus = powered.map { VehicleStatusReading(value: $0, updatedAt: date) }
+        }
     }
 }
 

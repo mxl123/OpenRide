@@ -1,154 +1,89 @@
+import CoreBluetooth
+import OpenRideCore
 import SwiftUI
 
 struct VehicleScannerSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
-
     let targetVehicleId: String?
 
-    private var likelyVehicles: [DiscoveredPeripheral] {
-        store.discoveredPeripherals.filter(\.isLikelyVehicle)
-    }
-
-    private var otherDevices: [DiscoveredPeripheral] {
-        store.discoveredPeripherals.filter { !$0.isLikelyVehicle }
-    }
-
     var body: some View {
+        let results = store.discoveryResults
         NavigationStack {
             List {
                 if store.bluetoothState != .poweredOn {
+                    RideSummary(symbol: "exclamationmark.triangle", title: "蓝牙不可用",
+                                detail: store.monitor.errorMessage ?? "请开启蓝牙并允许应用访问蓝牙设备。", color: .orange)
+                } else {
                     Section {
-                        Label {
-                            Text("请开启蓝牙并允许\(Bundle.main.appDisplayName)访问附近蓝牙设备。")
-                                .font(.subheadline)
-                        } icon: {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                }
-
-                if !likelyVehicles.isEmpty {
-                    Section("识别到的电动车") {
-                        ForEach(likelyVehicles) { device in
-                            PeripheralRow(device: device) {
-                                select(device)
-                            }
-                        }
-                    }
-                }
-
-                Section {
-                    if otherDevices.isEmpty && likelyVehicles.isEmpty {
                         HStack(spacing: 12) {
-                            ProgressView()
-                            Text("正在扫描附近蓝牙车辆，请靠近车辆并保持蓝牙开启…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 8)
-                    } else {
-                        ForEach(otherDevices) { device in
-                            PeripheralRow(device: device) {
-                                select(device)
+                            if store.isDiscoveryScanning { ProgressView() }
+                            Text(store.isDiscoveryScanning ? "正在扫描附近设备" : "扫描已停止")
+                                .font(.headline)
+                            Spacer()
+                            Button(store.isDiscoveryScanning ? "暂停" : "重新扫描") {
+                                if store.isDiscoveryScanning { store.stopDiscoveryScan(keepResults: true) }
+                                else { store.startDiscoveryScan() }
                             }
+                            .buttonStyle(.borderless)
                         }
+                        .frame(minHeight: 44)
+                    } footer: {
+                        Text("靠近车辆，核对设备名称和标识后再选择。")
                     }
-                } header: {
-                    Text(likelyVehicles.isEmpty ? "附近蓝牙设备" : "其他附近蓝牙设备")
-                } footer: {
-                    Text("iOS 隐私保护不会直接暴露蓝牙 MAC 地址，选择对应车辆设备后应用会保存蓝牙配对标识用于后续一键连接。")
+                }
+                if !results.vehicles.isEmpty {
+                    Section("可能是车辆 · \(results.vehicles.count)") {
+                        ForEach(results.vehicles) { device in peripheralRow(device) }
+                    }
+                }
+                if !results.others.isEmpty {
+                    Section("其他设备 · \(results.others.count)") {
+                        ForEach(results.others) { device in peripheralRow(device) }
+                    }
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle(targetVehicleId == nil ? "扫描附近车辆" : "关联蓝牙设备")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    if store.isDiscoveryScanning {
-                        ProgressView()
-                    } else {
-                        Button("重新扫描") { store.startDiscoveryScan() }
-                    }
-                }
             }
-            .onAppear {
-                store.startDiscoveryScan()
-            }
-            .onDisappear {
-                store.stopDiscoveryScan()
-            }
+            .onAppear { store.startDiscoveryScan() }
+            .onDisappear { store.stopDiscoveryScan() }
         }
     }
 
-    private func select(_ device: DiscoveredPeripheral) {
-        store.stopDiscoveryScan()
-        store.addOrBindPeripheral(device, toExistingVehicleId: targetVehicleId)
-        dismiss()
-    }
-}
-
-private struct PeripheralRow: View {
-    let device: DiscoveredPeripheral
-    let onTap: () -> Void
-
-    var body: some View {
-        Button(action: onTap) {
-            HStack(spacing: 12) {
-                Image(systemName: device.isLikelyVehicle ? "scooter" : "antenna.radiowaves.left.and.right")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(device.isLikelyVehicle ? Color.accentColor : .secondary)
-                    .frame(width: 32, height: 32)
-                    .background(
-                        (device.isLikelyVehicle ? Color.accentColor : Color.secondary).opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(device.name)
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                    if let mac = device.inferredMac {
-                        Text(mac)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(String(device.id.uuidString.prefix(13)) + "…")
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+    private func peripheralRow(_ device: DiscoveredPeripheral) -> some View {
+        Button {
+            store.stopDiscoveryScan()
+            store.addOrBindPeripheral(device, toExistingVehicleId: targetVehicleId)
+            dismiss()
+        } label: {
+            let info = RideSummary(symbol: device.isLikelyVehicle ? "scooter" : "antenna.radiowaves.left.and.right",
+                                   title: device.name, detail: device.inferredMac ?? String(device.id.uuidString.prefix(13)) + "…",
+                                   color: device.isLikelyVehicle ? .rideBlue : .secondary)
+            let signal = VStack(alignment: .trailing, spacing: 4) {
+                HStack(alignment: .bottom, spacing: 2) {
+                    ForEach(1...4, id: \.self) { level in
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(level <= device.signalBars ? Color.rideGreen : Color.secondary.opacity(0.25))
+                            .frame(width: 3, height: CGFloat(4 + level * 3))
                     }
                 }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    SignalBarsView(bars: device.signalBars)
-                    Text("\(device.rssi) dBm")
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+                .accessibilityHidden(true)
+                Text("\(device.rssi) dBm").font(.caption.monospacedDigit()).foregroundStyle(Color.rideDetail)
             }
+            ViewThatFits(in: .horizontal) {
+                HStack { info.fixedSize(); Spacer(); signal.fixedSize() }
+                VStack(alignment: .leading) { info; signal.padding(.leading, 48) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-}
-
-private struct SignalBarsView: View {
-    let bars: Int
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(1...4, id: \.self) { level in
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(level <= bars ? Color.green : Color.secondary.opacity(0.25))
-                    .frame(width: 3, height: CGFloat(4 + level * 3))
-            }
-        }
-        .frame(height: 16)
+        .disabled(store.bluetoothState != .poweredOn)
     }
 }

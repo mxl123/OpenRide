@@ -23,14 +23,14 @@ struct CloudAccountsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-            } footer: {
-                Text("登录官方账号后自动同步车辆列表与蓝牙钥匙。退出账号后，已保存的本机钥匙仍可离线使用。")
             }
 
-            Section("账号状态") {
+            Section {
+                RideSummary(symbol: account.loggedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle",
+                            title: selectedBrand.cloudTitle,
+                            detail: account.loggedIn ? account.accountDisplay : "登录后自动同步车辆与蓝牙钥匙",
+                            color: account.loggedIn ? .rideGreen : .rideBlue)
                 if account.loggedIn {
-                    LabeledContent("已登录账号", value: account.accountDisplay)
-
                     Button {
                         Task { await store.syncCloudVehicles(brand: selectedBrand, refresh: true) }
                     } label: {
@@ -49,24 +49,18 @@ struct CloudAccountsView: View {
                         Label("查询新车辆绑定信息", systemImage: "plus.circle")
                     }
                     .disabled(account.busy)
-
-                    Button(role: .destructive) {
-                        showLogoutConfirm = true
-                    } label: {
-                        Label("退出\(selectedBrand.cloudTitle)", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                    .disabled(account.busy)
                 } else {
                     Button {
                         showLoginSheet = true
                     } label: {
                         HStack {
-                            Label("登录或注册\(selectedBrand.cloudTitle)", systemImage: "person.crop.circle.badge.plus")
-                                .fontWeight(.semibold)
-                            Spacer()
+                            Text("登录或注册").fontWeight(.semibold)
                             if account.busy { ProgressView() }
                         }
+                        .frame(maxWidth: .infinity, minHeight: 32)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(account.busy)
                 }
 
@@ -77,7 +71,7 @@ struct CloudAccountsView: View {
                 } else if let info = account.infoMessage {
                     Label(info, systemImage: "info.circle")
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.rideDetail)
                 }
             }
 
@@ -103,6 +97,21 @@ struct CloudAccountsView: View {
                             }
                         )
                     }
+                }
+            }
+            if account.loggedIn {
+                Section {
+                    Button(role: .destructive) { showLogoutConfirm = true } label: {
+                        Label("退出\(selectedBrand.cloudTitle)", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+                    .disabled(account.busy)
+                } footer: {
+                    Text("退出账号后，仍可离线使用已保存的本机钥匙。")
+                }
+            } else {
+                Section {
+                    RideSummary(symbol: "lock.shield", title: "离线使用",
+                                detail: "同步后，钥匙加密保存在本机。退出账号也能继续使用。")
                 }
             }
         }
@@ -146,7 +155,7 @@ private struct CloudVehicleRow: View {
                     if !grant.macAddress.isEmpty {
                         Text(grant.macAddress)
                             .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.rideDetail)
                     }
                 }
                 Spacer()
@@ -164,7 +173,7 @@ private struct CloudVehicleRow: View {
             } else {
                 Label("钥匙已加密保存在本机", systemImage: "checkmark.shield.fill")
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Color.rideGreen)
             }
 
             if grant.availableProtocols.count > 1 {
@@ -180,7 +189,7 @@ private struct CloudVehicleRow: View {
             } else if let proto = selectedProtocol {
                 Text("协议：\(proto.displayName)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.rideDetail)
             }
 
             if !grant.macAddress.isEmpty && grant.unavailableReason == nil {
@@ -189,7 +198,7 @@ private struct CloudVehicleRow: View {
                         .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
+                .controlSize(.regular)
             }
         }
         .padding(.vertical, 4)
@@ -241,6 +250,14 @@ private struct CloudLoginSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("操作", selection: $isRegistration) {
+                        Text("登录").tag(false)
+                        Text("注册").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .disabled(account.busy)
+                }
                 Section {
                     TextField("11 位中国大陆手机号", text: $phone)
                         .keyboardType(.phonePad)
@@ -294,10 +311,6 @@ private struct CloudLoginSheet: View {
                     Text("不保存短信验证码与注册密码，登录令牌将加密保存在系统钥匙串中。")
                 }
 
-                Section {
-                    Toggle("注册新账号", isOn: $isRegistration)
-                }
-
                 if let error = account.errorMessage {
                     Section {
                         Text(error)
@@ -308,7 +321,7 @@ private struct CloudLoginSheet: View {
                     Section {
                         Text(info)
                             .font(.footnote)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.rideDetail)
                     }
                 }
 
@@ -337,6 +350,8 @@ private struct CloudLoginSheet: View {
                         }
                         .contentShape(Rectangle())
                     }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
                     .disabled(!canSubmit)
                 }
             }
@@ -386,15 +401,13 @@ private struct CloudLoginSheet: View {
                 }
             }
             .task(id: account.codeRetryAt) {
-                while let retryAt = account.codeRetryAt {
+                while !Task.isCancelled, let retryAt = account.codeRetryAt {
                     let remain = Int(ceil(retryAt.timeIntervalSinceNow))
-                    if remain <= 0 {
-                        countdownSeconds = 0
-                        break
-                    }
+                    if remain <= 0 { break }
                     countdownSeconds = remain
-                    try? await Task.sleep(for: .seconds(1))
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 }
+                if !Task.isCancelled { countdownSeconds = 0 }
             }
         }
     }
@@ -443,7 +456,7 @@ private struct CloudBindingQuerySheet: View {
                         if plan.credentials != nil {
                             Label("已获取出厂密钥 K0，可在车辆旁完成蓝牙配对", systemImage: "checkmark.circle.fill")
                                 .font(.footnote)
-                                .foregroundStyle(.green)
+                                .foregroundStyle(Color.rideGreen)
                         }
                     }
                 }
