@@ -37,7 +37,7 @@ struct VehicleDashboardView: View {
                 }
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("OpenRide")
+            .navigationTitle(Bundle.main.appDisplayName)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if !store.vehicles.isEmpty {
@@ -228,7 +228,7 @@ private struct WelcomeEmptyContent: View {
                         icon: "sparkles",
                         tint: .purple,
                         title: "Siri 与快捷指令",
-                        subtitle: "支持“嘿 Siri，用 OpenRide 上电”，也可添加到锁屏或操作按钮。"
+                        subtitle: "支持“嘿 Siri，用\(Bundle.main.appDisplayName)上电”，也可添加到锁屏或操作按钮。"
                     )
                 }
                 .padding(18)

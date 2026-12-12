@@ -280,7 +280,7 @@ public final class AppStore {
         switch state {
         case .poweredOn: return nil
         case .poweredOff: return "蓝牙已关闭，请在控制中心或系统设置中开启"
-        case .unauthorized: return "未授予蓝牙权限，请在系统设置中允许 OpenRide 使用蓝牙"
+        case .unauthorized: return "未授予蓝牙权限，请在系统设置中允许\(Bundle.main.appDisplayName)使用蓝牙"
         case .unsupported: return "当前设备不支持低功耗蓝牙"
         default: return "正在初始化蓝牙…"
         }
@@ -944,13 +944,13 @@ public final class AppStore {
     /// Executes an action directly for Siri / AppIntents.
     public func executeIntentAction(_ action: VehicleControlAction) async throws -> String {
         guard let vehicle = selectedVehicle else {
-            throw OpenRideError.invalidState("请先在 OpenRide 中添加并选择车辆")
+            throw OpenRideError.invalidState("请先在\(Bundle.main.appDisplayName)中添加并选择车辆")
         }
         guard let credentials = keychain.readCredentials(for: vehicle.id) else {
             throw OpenRideError.invalidState("当前车辆尚未保存蓝牙钥匙")
         }
         guard let peripheralId = vehicle.peripheralIdentifier else {
-            throw OpenRideError.invalidState("请先在 OpenRide 中完成蓝牙设备配对")
+            throw OpenRideError.invalidState("请先在\(Bundle.main.appDisplayName)中完成蓝牙设备配对")
         }
 
         let ble = self.bleManager

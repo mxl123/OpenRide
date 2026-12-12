@@ -154,7 +154,7 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Label("已支持 Siri 与「快捷指令」", systemImage: "sparkles")
                     .font(.subheadline.weight(.medium))
-                Text("可以说“嘿 Siri，用 OpenRide 上电 / 解锁 / 锁车 / 寻车”，或在 iPhone 操作按钮、锁屏小组件中绑定快捷指令。")
+                Text("可以说“嘿 Siri，用\(Bundle.main.appDisplayName)上电 / 解锁 / 锁车 / 寻车”，或在 iPhone 操作按钮、锁屏小组件中绑定快捷指令。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>OpenRide</string>
+	<string>小电电</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,9 +25,9 @@
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>OpenRide 需要使用蓝牙连接您的电动车以执行上电、解锁、锁车、读取状态以及接近感应监测。</string>
+	<string>需要使用蓝牙连接您的电动车以执行上电、解锁、锁车、读取状态以及接近感应监测。</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>OpenRide 需要使用蓝牙与您的电动车建立加密通信会话。</string>
+	<string>需要使用蓝牙与您的电动车建立加密通信会话。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

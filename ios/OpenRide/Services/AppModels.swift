@@ -3,6 +3,19 @@ import OpenRideCore
 import UniformTypeIdentifiers
 import SwiftUI
 
+public extension Bundle {
+    /// Reads the configured display name from Info.plist (`CFBundleDisplayName`, falling back to `CFBundleName`).
+    var appDisplayName: String {
+        if let name = object(forInfoDictionaryKey: "CFBundleDisplayName") as? String, !name.isEmpty {
+            return name
+        }
+        if let name = object(forInfoDictionaryKey: "CFBundleName") as? String, !name.isEmpty {
+            return name
+        }
+        return "OpenRide"
+    }
+}
+
 public enum ThemeMode: String, Codable, CaseIterable, Identifiable, Sendable {
     case system
     case light

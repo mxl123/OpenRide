@@ -20,7 +20,7 @@ struct VehicleScannerSheet: View {
                 if store.bluetoothState != .poweredOn {
                     Section {
                         Label {
-                            Text("请开启蓝牙并允许 OpenRide 访问附近蓝牙设备。")
+                            Text("请开启蓝牙并允许\(Bundle.main.appDisplayName)访问附近蓝牙设备。")
                                 .font(.subheadline)
                         } icon: {
                             Image(systemName: "exclamationmark.triangle.fill")
