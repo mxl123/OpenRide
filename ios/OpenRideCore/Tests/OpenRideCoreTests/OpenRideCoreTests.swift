@@ -45,6 +45,39 @@ final class OpenRideCoreTests: XCTestCase {
         XCTAssertEqual(engine.state, .waiting)
     }
 
+    func testBackgroundApproachAfterSparseAdvertisements() {
+        let engine = ProximityEngine(initialConfig: ProximityConfig(
+            dwellMs: 2_000, minSamples: 3, maxSampleGapMs: 6_000
+        ))
+        // Sparse advertisements must not accumulate toward an unlock.
+        for time: Int64 in [0, 8_000, 16_000] {
+            XCTAssertEqual(engine.sample(rssi: -55, now: time), .none)
+        }
+        // On connection, a weak signal followed by a sustained approach triggers once.
+        for time: Int64 in [24_000, 24_500, 25_000] {
+            XCTAssertEqual(engine.sample(rssi: -85, now: time), .none)
+        }
+        var triggers: [Int64] = []
+        for time in stride(from: Int64(25_500), through: 38_500, by: 500) {
+            if engine.sample(rssi: -50, now: time) == .near { triggers.append(time) }
+        }
+        XCTAssertEqual(triggers, [28_500])
+    }
+
+    func testBackgroundSamplesAfterManualLockRequireDeparture() {
+        let engine = ProximityEngine(initialConfig: ProximityConfig(
+            dwellMs: 2_000, minSamples: 3, maxSampleGapMs: 6_000
+        ))
+        engine.requireDeparture()
+        for time: Int64 in [0, 500, 1_000, 1_500, 2_000, 10_000, 10_500, 11_000, 11_500, 12_000] {
+            XCTAssertEqual(engine.sample(rssi: -45, now: time), .none)
+        }
+        engine.reconfigure(ProximityConfig(dwellMs: 2_000))
+        for time: Int64 in [13_000, 14_000, 15_000] {
+            XCTAssertEqual(engine.sample(rssi: -45, now: time), .none)
+        }
+    }
+
     func testDistanceCalibrationAndSamples() {
         let cal = DistanceCalibration(referenceRssi: -58, referenceHalfMeters: 2)
         XCTAssertEqual(cal.threshold(halfMeters: 2), -58)

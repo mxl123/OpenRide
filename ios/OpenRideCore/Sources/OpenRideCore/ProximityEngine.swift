@@ -58,8 +58,14 @@ public enum ProximityState: Equatable, Sendable {
 
 /// Hysteresis, a minimum sampling interval and continuous dwell suppress transient peaks.
 public final class ProximityEngine {
+    public enum EntryMode {
+        case filtered
+        case connected
+    }
+
     private var config: ProximityConfig
     private var departureRequired = false
+    private var departureDwellMs: Int64 = 0
     private var near = false
     private var lastSample: Int64 = -1
     private var lastClock: Int64 = -1
@@ -67,6 +73,8 @@ public final class ProximityEngine {
     private var candidateLast: Int64 = -1
     private var count = 0
     private var filtered: Double?
+    private var entryMode: EntryMode = .filtered
+    private var toleratedDip = false
 
     public init(initialConfig: ProximityConfig = ProximityConfig()) {
         self.config = initialConfig
@@ -79,8 +87,9 @@ public final class ProximityEngine {
         filtered = nil
     }
 
-    public func requireDeparture() {
+    public func requireDeparture(minimumDwellMs: Int64 = 0) {
         departureRequired = true
+        departureDwellMs = minimumDwellMs
         clearCandidate()
     }
 
@@ -106,6 +115,7 @@ public final class ProximityEngine {
         candidateStart = -1
         candidateLast = -1
         count = 0
+        toleratedDip = false
     }
 
     private func expire(_ now: Int64) -> ProximityEvent {
@@ -135,7 +145,7 @@ public final class ProximityEngine {
         return wasNear ? .none : .near
     }
 
-    public func sample(rssi: Int, now: Int64) -> ProximityEvent {
+    public func sample(rssi: Int, now: Int64, entryMode: EntryMode = .filtered) -> ProximityEvent {
         advanceClock(now)
         let expiration = expire(now)
         guard (-127 ... -1).contains(rssi) else { return expiration }
@@ -159,9 +169,27 @@ public final class ProximityEngine {
 
         guard let level = filtered else { return expiration }
         let leaving = near || departureRequired
-        let qualifies = leaving ? (level <= Double(config.exitRssi)) : (level >= Double(config.enterRssi))
+        if self.entryMode != entryMode {
+            self.entryMode = entryMode
+            if !leaving { clearCandidate() }
+        }
+
+        // Connected reads arrive at roughly 0.5–1 s intervals. Start dwell at the
+        // first real hit, without waiting for distant readings to wash out of the EMA.
+        let direct = entryMode == .connected && !leaving
+        if direct, candidateLast >= 0, now - candidateLast > min(config.maxSampleGapMs, 2_500) {
+            clearCandidate()
+        }
+        let entryLevel = direct ? Double(rssi) : level
+        let qualifies = leaving ? (level <= Double(config.exitRssi)) : (entryLevel >= Double(config.enterRssi))
 
         if !qualifies {
+            // Allow one small fluctuation per approach. It never counts as a hit
+            // or confirms entry, even when the dwell time has elapsed.
+            if direct, candidateStart >= 0, !toleratedDip, rssi >= config.enterRssi - 2 {
+                toleratedDip = true
+                return expiration
+            }
             if departureRequired && !near && level >= Double(config.enterRssi) {
                 near = true
             }
@@ -178,8 +206,10 @@ public final class ProximityEngine {
             candidateLast = now
         }
 
-        if count >= config.minSamples && now - candidateStart >= config.dwellMs {
+        let dwell = leaving ? max(config.dwellMs, departureDwellMs) : config.dwellMs
+        if count >= config.minSamples && now - candidateStart >= dwell {
             near = !leaving
+            if leaving { departureDwellMs = 0 }
             clearCandidate()
             departureRequired = near
             return near ? .near : .away

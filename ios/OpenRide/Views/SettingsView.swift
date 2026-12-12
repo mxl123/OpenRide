@@ -107,35 +107,47 @@ struct SettingsView: View {
 
     private var autoControlSection: some View {
         @Bindable var bindableStore = store
-        return Section {
-            Picker("自动感应模式", selection: $bindableStore.settings.proximityMode) {
-                ForEach(ProximityMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+        return Group {
+            Section {
+                Picker("自动感应模式", selection: $bindableStore.settings.proximityMode) {
+                    ForEach(ProximityMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
                 }
+            } header: {
+                Text("自动感应策略")
+            } footer: {
+                Text("感应上电与感应解锁互斥。单次接近仅自动触发一次，离开车辆并重新接近后才再次触发。支持后台与锁屏自动感应；请保持应用在后台挂起，不要在多任务界面手动上滑关闭，否则 iOS 系统会停止蓝牙后台唤醒。")
             }
-
-            Stepper(
-                "失败后重试：\(store.settings.automaticRetries) 次",
-                value: $bindableStore.settings.automaticRetries,
-                in: 0...5
-            )
-
-            Stepper(
-                "重试间隔：\(store.settings.automaticRetrySeconds) 秒",
-                value: $bindableStore.settings.automaticRetrySeconds,
-                in: 1...10
-            )
-
-            Stepper(
-                "冷却间隔：\(store.settings.cooldownSeconds) 秒",
-                value: $bindableStore.settings.cooldownSeconds,
-                in: 15...120,
-                step: 15
-            )
-        } header: {
-            Text("自动感应策略")
-        } footer: {
-            Text("感应上电与感应解锁互斥。单次接近仅自动触发一次，离开车辆并重新接近后才再次触发。支持后台与锁屏自动感应；请保持应用在后台挂起，不要在多任务界面手动上滑关闭，否则 iOS 系统会停止蓝牙后台唤醒。")
+            Section {
+                Stepper(
+                    "失败后重试：\(store.settings.automaticRetries) 次",
+                    value: $bindableStore.settings.automaticRetries,
+                    in: 0...5
+                )
+                Stepper(
+                    "重试间隔：\(store.settings.automaticRetrySeconds) 秒",
+                    value: $bindableStore.settings.automaticRetrySeconds,
+                    in: 1...10
+                )
+                .disabled(store.settings.automaticRetries == 0)
+            } header: {
+                Text("同一次接近")
+            } footer: {
+                Text("蓝牙信号采样不占用重试次数。自动解锁或上电最多尝试 \(store.settings.automaticRetries + 1) 次（含首次），显示「已发送」或「成功」后停止重试。")
+            }
+            Section {
+                Stepper(
+                    "冷却间隔：\(store.settings.cooldownSeconds) 秒",
+                    value: $bindableStore.settings.cooldownSeconds,
+                    in: 15...120,
+                    step: 15
+                )
+            } header: {
+                Text("下一次接近")
+            } footer: {
+                Text("从上次自动尝试开始计时。再次触发需同时满足两个条件，冷却已结束，且已确认离开后重新靠近。短暂断连不会重置感应。")
+            }
         }
     }
 
