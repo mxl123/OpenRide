@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import OpenRideCore
 import SwiftUI
+import UIKit
 
 @Observable
 @MainActor
@@ -26,7 +27,6 @@ public final class AppStore {
     public var isDiscoveryScanning: Bool = false
     public var control = VehicleControlState()
     public var monitor = MonitorState()
-    public var demo = DemoModeState()
     public var isCalibrating: Bool = false
     public var toastMessage: String?
 
@@ -50,9 +50,9 @@ public final class AppStore {
     private var lastAutoTriggerAt: Date?
     private var autoAttemptedForApproach = false
     private var monitorTickTask: Task<Void, Never>?
-    private var demoTask: Task<Void, Never>?
-    private var demoSession: DemoSession?
     private var toastTask: Task<Void, Never>?
+    private var isAppInBackground = false
+    private var controlBackgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
     private enum StorageKey {
         static let settings = "openride.ios.settings.v1"
@@ -133,12 +133,6 @@ public final class AppStore {
         if let data = try? JSONEncoder().encode(settings) {
             defaults.set(data, forKey: StorageKey.settings)
         }
-        if let session = demoSession {
-            session.reconfigure(
-                config: settings.proximityConfig(for: settings.selectedVehicleId),
-                cooldownMs: Int64(settings.cooldownSeconds) * 1000
-            )
-        }
     }
 
     private func persistVehicles() {
@@ -165,8 +159,8 @@ public final class AppStore {
         }
     }
 
-    public func recordEvent(title: String, detail: String, demo: Bool = false, symbol: String = "antenna.radiowaves.left.and.right") {
-        let event = RideEvent(title: title, detail: detail, isDemo: demo, symbolName: symbol)
+    public func recordEvent(title: String, detail: String, symbol: String = "antenna.radiowaves.left.and.right") {
+        let event = RideEvent(title: title, detail: detail, symbolName: symbol)
         events = Array(([event] + events).prefix(120))
     }
 
@@ -203,11 +197,82 @@ public final class AppStore {
             }
         }
 
+        bleManager.onMonitoredServiceUUIDs = { [weak self] peripheralId, uuids in
+            Task { @MainActor in
+                self?.mergeAdvertisedServiceUUIDs(uuids, forPeripheralId: peripheralId)
+            }
+        }
+
+        bleManager.onMonitoredPresenceLost = { [weak self] peripheralId in
+            Task { @MainActor in
+                self?.handleMonitoredPresenceLost(peripheralId: peripheralId)
+            }
+        }
+
         bleManager.onConnectionChanged = { [weak self] peripheralId, connected in
             Task { @MainActor in
                 guard let self, self.selectedVehicle?.peripheralIdentifier == peripheralId else { return }
                 self.control.connected = connected
             }
+        }
+    }
+
+    // MARK: - App Lifecycle & Background BLE Restoration
+
+    public func handleApplicationLaunch(launchedForBluetoothRestore: Bool) {
+        let inBackground = launchedForBluetoothRestore || UIApplication.shared.applicationState == .background
+        isAppInBackground = inBackground
+        bleManager.setBackgroundMode(inBackground)
+        applyMonitoringState()
+    }
+
+    public func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            guard isAppInBackground else { return }
+            isAppInBackground = false
+            bleManager.setBackgroundMode(false)
+            applyMonitoringState()
+        case .background:
+            guard !isAppInBackground else { return }
+            isAppInBackground = true
+            cancelCalibration()
+            if isDiscoveryScanning {
+                stopDiscoveryScan()
+            }
+            bleManager.setBackgroundMode(true)
+            applyMonitoringState()
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func mergeAdvertisedServiceUUIDs(_ incoming: [String], forPeripheralId peripheralId: UUID) {
+        guard !incoming.isEmpty,
+              let idx = vehicles.firstIndex(where: { $0.peripheralIdentifier == peripheralId }) else { return }
+        let existing = vehicles[idx].advertisedServiceUUIDs
+        var merged = existing
+        for uuid in incoming where !merged.contains(uuid) {
+            merged.append(uuid)
+        }
+        if merged != existing {
+            vehicles[idx].advertisedServiceUUIDs = merged
+        }
+    }
+
+    private func handleMonitoredPresenceLost(peripheralId: UUID) {
+        guard let vehicle = selectedVehicle, vehicle.peripheralIdentifier == peripheralId else { return }
+        let wasNear = (monitor.proximity == .near)
+        autoAttemptedForApproach = false
+        proximityEngine = ProximityEngine(
+            initialConfig: settings.proximityConfig(for: vehicle.id, background: isAppInBackground)
+        )
+        monitor.signal = nil
+        monitor.proximity = .waiting
+        if wasNear {
+            recordEvent(title: "车辆离开蓝牙范围", detail: "\(vehicle.name) · 下次靠近时可再次触发感应", symbol: "wave.3.right")
         }
     }
 
@@ -253,7 +318,9 @@ public final class AppStore {
         cancelCalibration()
         settings.selectedVehicleId = vehicleId
         autoAttemptedForApproach = false
-        proximityEngine = ProximityEngine(initialConfig: settings.proximityConfig(for: vehicleId))
+        proximityEngine = ProximityEngine(
+            initialConfig: settings.proximityConfig(for: vehicleId, background: isAppInBackground)
+        )
         syncControlStateForSelectedVehicle()
         applyMonitoringState()
     }
@@ -261,10 +328,14 @@ public final class AppStore {
     public func addOrBindPeripheral(_ peripheral: DiscoveredPeripheral, toExistingVehicleId targetId: String? = nil) {
         if let targetId, let idx = vehicles.firstIndex(where: { $0.id == targetId }) {
             vehicles[idx].peripheralIdentifier = peripheral.id
+            if !peripheral.advertisedServiceUUIDs.isEmpty {
+                vehicles[idx].advertisedServiceUUIDs = peripheral.advertisedServiceUUIDs
+            }
             if vehicles[idx].macAddress == nil, let mac = peripheral.inferredMac {
                 vehicles[idx].macAddress = mac
             }
             selectVehicle(targetId)
+            applyMonitoringState()
             showToast("已绑定蓝牙设备「\(peripheral.name)」")
             recordEvent(title: "绑定蓝牙设备", detail: "\(vehicles[idx].name) 已关联 \(peripheral.name)", symbol: "link")
             return
@@ -272,7 +343,11 @@ public final class AppStore {
 
         if let mac = peripheral.inferredMac, let idx = vehicles.firstIndex(where: { $0.id == mac || $0.macAddress == mac }) {
             vehicles[idx].peripheralIdentifier = peripheral.id
+            if !peripheral.advertisedServiceUUIDs.isEmpty {
+                vehicles[idx].advertisedServiceUUIDs = peripheral.advertisedServiceUUIDs
+            }
             selectVehicle(vehicles[idx].id)
+            applyMonitoringState()
             showToast("已关联车辆「\(vehicles[idx].name)」")
             return
         }
@@ -282,7 +357,8 @@ public final class AppStore {
             id: vehicleId,
             name: peripheral.name,
             macAddress: peripheral.inferredMac,
-            peripheralIdentifier: peripheral.id
+            peripheralIdentifier: peripheral.id,
+            advertisedServiceUUIDs: peripheral.advertisedServiceUUIDs
         )
         if let idx = vehicles.firstIndex(where: { $0.id == vehicleId }) {
             vehicles[idx] = newVehicle
@@ -290,6 +366,7 @@ public final class AppStore {
             vehicles.append(newVehicle)
         }
         selectVehicle(vehicleId)
+        applyMonitoringState()
         showToast("已添加车辆「\(peripheral.name)」")
         recordEvent(title: "添加车辆", detail: peripheral.name, symbol: "plus.circle.fill")
     }
@@ -417,20 +494,27 @@ public final class AppStore {
             return
         }
 
-        proximityEngine.reconfigure(settings.proximityConfig(for: vehicle.id))
-        bleManager.startMonitoring(peripheralId: peripheralId)
+        proximityEngine.reconfigure(
+            settings.proximityConfig(for: vehicle.id, background: isAppInBackground)
+        )
+        bleManager.startMonitoring(
+            peripheralId: peripheralId,
+            serviceUUIDs: vehicle.advertisedServiceUUIDs
+        )
         monitor.isScanning = (bluetoothState == .poweredOn)
 
-        monitorTickTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard let self, !Task.isCancelled else { break }
-                let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
-                let event = self.proximityEngine.tick(now: nowMs)
-                self.monitor.signal = self.proximityEngine.signal
-                self.monitor.proximity = self.proximityEngine.state
-                if event == .lost {
-                    self.monitor.signal = nil
+        if !isAppInBackground {
+            monitorTickTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard let self, !Task.isCancelled else { break }
+                    let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
+                    let event = self.proximityEngine.tick(now: nowMs)
+                    self.monitor.signal = self.proximityEngine.signal
+                    self.monitor.proximity = self.proximityEngine.state
+                    if event == .lost {
+                        self.monitor.signal = nil
+                    }
                 }
             }
         }
@@ -507,13 +591,33 @@ public final class AppStore {
         var dist = settings.distanceConfig(for: settings.selectedVehicleId)
         transform(&dist)
         settings.perVehicleDistance[settings.selectedVehicleId] = dist
-        proximityEngine.reconfigure(settings.proximityConfig(for: settings.selectedVehicleId))
+        proximityEngine.reconfigure(
+            settings.proximityConfig(for: settings.selectedVehicleId, background: isAppInBackground)
+        )
     }
 
     // MARK: - Vehicle Control Actions
 
+    private func beginControlBackgroundTask() {
+        endControlBackgroundTask()
+        controlBackgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "OpenRideVehicleControl") { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.bleManager.cancelActiveTransport()
+                self?.endControlBackgroundTask()
+            }
+        }
+    }
+
+    private func endControlBackgroundTask() {
+        guard controlBackgroundTaskId != .invalid else { return }
+        let taskId = controlBackgroundTaskId
+        controlBackgroundTaskId = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
+    }
+
     public func cancelVehicleOperation() {
         bleManager.cancelActiveTransport()
+        endControlBackgroundTask()
         control.busy = false
         control.statusMessage = "已取消操作"
     }
@@ -550,6 +654,8 @@ public final class AppStore {
         let ble = self.bleManager
         let keychainRef = self.keychain
 
+        beginControlBackgroundTask()
+
         operationQueue.async { [weak self] in
             var lastError: String?
             var finalResult: VehicleDriverResult = .failed
@@ -560,6 +666,7 @@ public final class AppStore {
             for attempt in 1...maxAttempts {
                 do {
                     let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                    defer { transport.close() }
                     let driver = try VehicleDriverFactory.makeDriver(
                         credentials: credentials,
                         transport: transport,
@@ -606,6 +713,7 @@ public final class AppStore {
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.endControlBackgroundTask()
                 self.control.busy = false
                 if let lockedState { self.control.locked = lockedState }
                 if let poweredState { self.control.powered = poweredState }
@@ -657,6 +765,7 @@ public final class AppStore {
         operationQueue.async { [weak self] in
             do {
                 let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                defer { transport.close() }
                 let driver = try VehicleDriverFactory.makeDriver(credentials: credentials, transport: transport, vehicleAddress: mac)
                 defer { driver.close() }
                 try driver.authenticate()
@@ -704,6 +813,7 @@ public final class AppStore {
         operationQueue.async { [weak self] in
             do {
                 let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                defer { transport.close() }
                 let driver = try VehicleDriverFactory.makeDriver(credentials: credentials, transport: transport, vehicleAddress: mac)
                 defer { driver.close() }
                 try driver.authenticate()
@@ -812,6 +922,7 @@ public final class AppStore {
         operationQueue.async { [weak self] in
             do {
                 let transport = try ble.makeTransport(peripheralId: peripheralId, protocol: credentials.vehicleProtocol)
+                defer { transport.close() }
                 let driver = try AimaStandardVehicleDriver(credentials: credentials, transport: transport)
                 defer { driver.close() }
                 try driver.authenticate()
@@ -893,64 +1004,6 @@ public final class AppStore {
         case .find: return "speaker.wave.2.fill"
         case .refresh: return "arrow.clockwise"
         }
-    }
-
-    // MARK: - Demo Mode
-
-    public func startDemo() {
-        demoTask?.cancel()
-        let session = DemoSession(
-            config: settings.proximityConfig(for: settings.selectedVehicleId),
-            cooldownMs: Int64(settings.cooldownSeconds) * 1000
-        )
-        demoSession = session
-        demo = DemoModeState(active: true, locked: true, autoUnlock: false, inputRssi: -90, signal: nil, proximity: .waiting)
-
-        demoTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self, let session = self.demoSession else { break }
-                let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1000)
-                let outcome = session.sample(rssi: self.demo.inputRssi, now: nowMs)
-                if outcome == .confirmed {
-                    self.recordEvent(title: "感应解锁成功", detail: "模拟车辆已确认解锁", demo: true, symbol: "flask.fill")
-                }
-                self.demo.locked = session.locked
-                self.demo.proximity = session.state
-                self.demo.signal = session.signal
-                try? await Task.sleep(for: .milliseconds(400))
-            }
-        }
-    }
-
-    public func endDemo() {
-        demoTask?.cancel()
-        demoTask = nil
-        demoSession = nil
-        demo = DemoModeState()
-    }
-
-    public func setDemoRssi(_ value: Int) {
-        guard demo.active else { return }
-        demo.inputRssi = min(-35, max(-100, value))
-    }
-
-    public func setDemoAutoUnlock(_ enabled: Bool) {
-        demoSession?.autoUnlock = enabled
-        demo.autoUnlock = enabled
-    }
-
-    public func toggleDemoLock() {
-        guard let session = demoSession else { return }
-        if session.locked {
-            _ = session.unlock()
-            recordEvent(title: "手动解锁", detail: "模拟车辆已确认解锁", demo: true, symbol: "lock.open.fill")
-        } else {
-            session.lock()
-            recordEvent(title: "手动锁车", detail: "模拟车辆已锁定", demo: true, symbol: "lock.fill")
-        }
-        demo.locked = session.locked
-        demo.proximity = session.state
-        demo.signal = session.signal
     }
 
     // MARK: - Cloud Account Operations

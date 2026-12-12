@@ -204,25 +204,6 @@ public final class UnavailableVehicle: VehicleDriver {
     public func unlock() -> VehicleDriverResult { .unavailable }
 }
 
-public final class DemoVehicle: VehicleDriver {
-    public init() {}
-    public let supportsUnlock = true
-    public let isAuthorized = true
-    public private(set) var locked = true
-    public var isLocked: Bool? { locked }
-    public private(set) var unlockCount = 0
-
-    public func unlock() -> VehicleDriverResult {
-        locked = false
-        unlockCount += 1
-        return .confirmed
-    }
-
-    public func lock() {
-        locked = true
-    }
-}
-
 /// A fresh automatic attempt requires an observed departure; loss of signal does not rearm.
 public final class AutoUnlockController {
     public enum Outcome: Equatable, Sendable {
@@ -280,54 +261,5 @@ public final class AutoUnlockController {
 
     public func suppressCurrentApproach() {
         attempted = true
-    }
-}
-
-/// Deterministic, isolated simulation used by Demo Mode and unit tests.
-public final class DemoSession {
-    private let engine: ProximityEngine
-    private let driver = DemoVehicle()
-    private let controller: AutoUnlockController
-
-    public init(config: ProximityConfig = ProximityConfig(), cooldownMs: Int64 = 60_000) {
-        self.engine = ProximityEngine(initialConfig: config)
-        self.controller = AutoUnlockController(driver: driver, cooldownMs: cooldownMs)
-    }
-
-    public var autoUnlock: Bool {
-        get { controller.enabled }
-        set { controller.enabled = newValue }
-    }
-
-    public var locked: Bool { driver.locked }
-    public var state: ProximityState { engine.state }
-    public var signal: Int? { engine.signal }
-
-    @discardableResult
-    public func sample(rssi: Int, now: Int64) -> AutoUnlockController.Outcome {
-        controller.onEvent(engine.sample(rssi: rssi, now: now), now: now)
-    }
-
-    @discardableResult
-    public func tick(now: Int64) -> AutoUnlockController.Outcome {
-        controller.onEvent(engine.tick(now: now), now: now)
-    }
-
-    public func reconfigure(config: ProximityConfig, cooldownMs: Int64) {
-        engine.reconfigure(config)
-        controller.reconfigureCooldown(cooldownMs)
-    }
-
-    public func lock() {
-        driver.lock()
-        engine.requireDeparture()
-        controller.suppressCurrentApproach()
-    }
-
-    @discardableResult
-    public func unlock() -> VehicleDriverResult {
-        engine.requireDeparture()
-        controller.suppressCurrentApproach()
-        return driver.unlock()
     }
 }

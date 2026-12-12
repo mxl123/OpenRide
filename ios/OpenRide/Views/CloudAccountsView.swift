@@ -114,27 +114,6 @@ struct CloudAccountsView: View {
         .sheet(isPresented: $showBindingSheet) {
             CloudBindingQuerySheet(brand: selectedBrand)
         }
-        .sheet(item: Binding(
-            get: { store.cloudAccounts[selectedBrand]?.captchaChallenge },
-            set: { if $0 == nil { store.cancelCloudCaptcha(brand: selectedBrand) } }
-        )) { _ in
-            NavigationStack {
-                CaptchaWebView { verifyParam, done in
-                    Task {
-                        let ok = await store.submitCloudCaptcha(brand: selectedBrand, verifyParam: verifyParam)
-                        done(ok)
-                    }
-                }
-                .navigationTitle("安全验证")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button("取消") { store.cancelCloudCaptcha(brand: selectedBrand) }
-                    }
-                }
-            }
-            .presentationDetents([.medium])
-        }
         .confirmationDialog("退出\(selectedBrand.cloudTitle)？", isPresented: $showLogoutConfirm, titleVisibility: .visible) {
             Button("退出账号", role: .destructive) {
                 store.logoutCloud(brand: selectedBrand)
@@ -223,14 +202,40 @@ private struct CloudLoginSheet: View {
 
     let brand: VehicleBrand
 
+    private enum Field: Hashable {
+        case phone
+        case code
+        case password
+    }
+
     @State private var phone: String = ""
     @State private var code: String = ""
     @State private var password: String = ""
     @State private var isRegistration: Bool = false
     @State private var countdownSeconds: Int = 0
+    @FocusState private var focusedField: Field?
 
     private var account: CloudAccountState {
         store.cloudAccounts[brand] ?? CloudAccountState()
+    }
+
+    private var normalizedPhone: String {
+        CloudMacNormalizer.normalizeChinaPhone(phone)
+    }
+
+    private var trimmedCode: String {
+        code.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSendCode: Bool {
+        !account.busy && countdownSeconds == 0 && CloudMacNormalizer.isValidChinaPhone(normalizedPhone)
+    }
+
+    private var canSubmit: Bool {
+        !account.busy
+            && CloudMacNormalizer.isValidChinaPhone(normalizedPhone)
+            && !trimmedCode.isEmpty
+            && (!isRegistration || !password.isEmpty)
     }
 
     var body: some View {
@@ -240,23 +245,48 @@ private struct CloudLoginSheet: View {
                     TextField("11 位中国大陆手机号", text: $phone)
                         .keyboardType(.phonePad)
                         .textContentType(.telephoneNumber)
+                        .focused($focusedField, equals: .phone)
+                        .onChange(of: phone) { _, newValue in
+                            let cleaned = CloudMacNormalizer.normalizeChinaPhone(newValue)
+                            let limited = cleaned.count > 11 ? String(cleaned.prefix(11)) : cleaned
+                            if limited != newValue {
+                                phone = limited
+                            }
+                        }
 
                     HStack {
                         TextField("短信验证码", text: $code)
                             .keyboardType(.numberPad)
                             .textContentType(.oneTimeCode)
+                            .focused($focusedField, equals: .code)
+                            .onChange(of: code) { _, newValue in
+                                let cleaned = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if cleaned != newValue {
+                                    code = cleaned
+                                }
+                            }
 
                         Button(countdownSeconds > 0 ? "\(countdownSeconds)s" : "获取验证码") {
+                            let targetPhone = normalizedPhone
+                            focusedField = .code
                             Task {
-                                await store.sendCloudCode(brand: brand, phone: phone, isRegistration: isRegistration)
+                                await store.sendCloudCode(brand: brand, phone: targetPhone, isRegistration: isRegistration)
+                                if store.cloudAccounts[brand]?.captchaChallenge != nil {
+                                    focusedField = nil
+                                } else {
+                                    try? await Task.sleep(for: .milliseconds(50))
+                                    focusedField = .code
+                                }
                             }
                         }
-                        .disabled(account.busy || countdownSeconds > 0 || !CloudMacNormalizer.isValidChinaPhone(phone))
+                        .buttonStyle(.borderless)
+                        .disabled(!canSendCode)
                     }
 
                     if isRegistration {
                         SecureField("设置账号密码（仅用于本次注册）", text: $password)
                             .textContentType(.newPassword)
+                            .focused($focusedField, equals: .password)
                     }
                 } header: {
                     Text(isRegistration ? "注册\(brand.cloudTitle)账号" : "短信验证码登录")
@@ -284,11 +314,14 @@ private struct CloudLoginSheet: View {
 
                 Section {
                     Button {
+                        let targetPhone = normalizedPhone
+                        let targetCode = trimmedCode
+                        focusedField = nil
                         Task {
                             if isRegistration {
-                                await store.registerCloud(brand: brand, phone: phone, code: code, password: password)
+                                await store.registerCloud(brand: brand, phone: targetPhone, code: targetCode, password: password)
                             } else {
-                                await store.loginCloud(brand: brand, phone: phone, code: code)
+                                await store.loginCloud(brand: brand, phone: targetPhone, code: targetCode)
                             }
                         }
                     } label: {
@@ -302,8 +335,9 @@ private struct CloudLoginSheet: View {
                             }
                             Spacer()
                         }
+                        .contentShape(Rectangle())
                     }
-                    .disabled(account.busy || !CloudMacNormalizer.isValidChinaPhone(phone) || code.isEmpty || (isRegistration && password.isEmpty))
+                    .disabled(!canSubmit)
                 }
             }
             .navigationTitle(brand.cloudTitle)
@@ -312,6 +346,34 @@ private struct CloudLoginSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") { dismiss() }
                 }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { focusedField = nil }
+                }
+            }
+            .sheet(item: Binding(
+                get: { store.cloudAccounts[brand]?.captchaChallenge },
+                set: { if $0 == nil { store.cancelCloudCaptcha(brand: brand) } }
+            )) { _ in
+                NavigationStack {
+                    CaptchaWebView { verifyParam, done in
+                        Task {
+                            let ok = await store.submitCloudCaptcha(brand: brand, verifyParam: verifyParam)
+                            done(ok)
+                            if ok {
+                                focusedField = .code
+                            }
+                        }
+                    }
+                    .navigationTitle("安全验证")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("取消") { store.cancelCloudCaptcha(brand: brand) }
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
             }
             .onChange(of: account.loggedIn) { _, loggedIn in
                 if loggedIn { dismiss() }

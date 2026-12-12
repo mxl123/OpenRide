@@ -20,9 +20,18 @@ public enum CloudMacNormalizer {
         return pairs.joined(separator: ":")
     }
 
+    public static func normalizeChinaPhone(_ raw: String) -> String {
+        let digits = String(raw.filter { $0.isASCII && $0.isNumber })
+        if digits.count == 13, digits.hasPrefix("861") {
+            return String(digits.dropFirst(2))
+        }
+        return digits
+    }
+
     public static func isValidChinaPhone(_ phone: String) -> Bool {
-        guard phone.count == 11, phone.first == "1" else { return false }
-        return phone.allSatisfy { $0.isASCII && $0.isNumber }
+        let normalized = normalizeChinaPhone(phone)
+        guard normalized.count == 11, normalized.first == "1" else { return false }
+        return normalized.allSatisfy { $0.isASCII && $0.isNumber }
     }
 
     public static func maskedPhone(_ phone: String) -> String {

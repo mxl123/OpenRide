@@ -63,11 +63,12 @@ public final class AimaCloudClient: VehicleCloudService {
     }
 
     private func sendSms(phone: String, type: String) async throws {
-        guard CloudMacNormalizer.isValidChinaPhone(phone) else {
+        let normalizedPhone = CloudMacNormalizer.normalizeChinaPhone(phone)
+        guard CloudMacNormalizer.isValidChinaPhone(normalizedPhone) else {
             throw CloudClientError.failure(message: "请输入正确的中国大陆手机号码")
         }
         var dummySession: [String: String]? = nil
-        let data = try await request(path: "/user/appUser/sendSmsCode", body: ["mobile": phone, "type": type], session: &dummySession)
+        let data = try await request(path: "/user/appUser/sendSmsCode", body: ["mobile": normalizedPhone, "type": type], session: &dummySession)
         if let dict = data as? [String: Any] {
             let delay = max(0, min(3600, (dict["buttonLockedRemainingSeconds"] as? Int) ?? 0))
             if let ok = dict["result"] as? Bool, !ok {
@@ -79,22 +80,24 @@ public final class AimaCloudClient: VehicleCloudService {
     }
 
     public func login(phone: String, code: String) async throws -> [String: String] {
-        guard CloudMacNormalizer.isValidChinaPhone(phone) else {
+        let normalizedPhone = CloudMacNormalizer.normalizeChinaPhone(phone)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudMacNormalizer.isValidChinaPhone(normalizedPhone) else {
             throw CloudClientError.failure(message: "请输入正确的中国大陆手机号码")
         }
-        guard !code.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard !trimmedCode.isEmpty else {
             throw CloudClientError.failure(message: "请输入短信验证码")
         }
         var dummySession: [String: String]? = nil
         guard let data = try await request(
             path: "/user/appUser/ssoLoginBySms",
-            body: ["mobile": phone, "smsCode": code],
+            body: ["mobile": normalizedPhone, "smsCode": trimmedCode],
             session: &dummySession
         ) as? [String: Any],
               let token = stringValue(data["accessToken"]) else {
             throw CloudClientError.failure(message: "登录响应缺少授权信息，请重试")
         }
-        var result: [String: String] = ["accessToken": token, "phone": phone]
+        var result: [String: String] = ["accessToken": token, "phone": normalizedPhone]
         for key in ["refreshToken", "userId", "uuid"] {
             if let val = stringValue(data[key]) { result[key] = val }
         }
@@ -102,10 +105,12 @@ public final class AimaCloudClient: VehicleCloudService {
     }
 
     public func register(phone: String, code: String, password: String) async throws -> [String: String]? {
-        guard CloudMacNormalizer.isValidChinaPhone(phone) else {
+        let normalizedPhone = CloudMacNormalizer.normalizeChinaPhone(phone)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudMacNormalizer.isValidChinaPhone(normalizedPhone) else {
             throw CloudClientError.failure(message: "请输入正确的中国大陆手机号码")
         }
-        guard !code.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard !trimmedCode.isEmpty else {
             throw CloudClientError.failure(message: "请输入短信验证码")
         }
         guard !password.isEmpty, password.count <= 128 else {
@@ -115,7 +120,7 @@ public final class AimaCloudClient: VehicleCloudService {
         let digest = OpenRideCrypto.md5Hex(password)
         let result = try await request(
             path: "/user/appUser/registration",
-            body: ["mobile": phone, "smsCode": code, "password": digest],
+            body: ["mobile": normalizedPhone, "smsCode": trimmedCode, "password": digest],
             session: &dummySession
         )
         if let ok = result as? Bool, !ok {
@@ -407,7 +412,8 @@ public final class YadeaCloudClient: VehicleCloudService {
     }
 
     public func sendCode(phone: String) async throws {
-        guard CloudMacNormalizer.isValidChinaPhone(phone) else {
+        let normalizedPhone = CloudMacNormalizer.normalizeChinaPhone(phone)
+        guard CloudMacNormalizer.isValidChinaPhone(normalizedPhone) else {
             throw CloudClientError.failure(message: "请输入正确的中国大陆手机号码")
         }
         if needsCaptcha && !captchaAccepted {
@@ -416,7 +422,7 @@ public final class YadeaCloudClient: VehicleCloudService {
             throw CloudClientError.captchaRequired(challenge)
         }
         captchaAccepted = false
-        _ = try await request(path: "user/sendCode", parameters: ["mobile": phone, "sendCode": 1], session: nil)
+        _ = try await request(path: "user/sendCode", parameters: ["mobile": normalizedPhone, "sendCode": 1], session: nil)
         needsCaptcha = true
     }
 
@@ -455,15 +461,17 @@ public final class YadeaCloudClient: VehicleCloudService {
     }
 
     private func authenticate(phone: String, code: String, password: String?) async throws -> [String: String] {
-        guard CloudMacNormalizer.isValidChinaPhone(phone) else {
+        let normalizedPhone = CloudMacNormalizer.normalizeChinaPhone(phone)
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard CloudMacNormalizer.isValidChinaPhone(normalizedPhone) else {
             throw CloudClientError.failure(message: "请输入正确的中国大陆手机号码")
         }
-        guard !code.trimmingCharacters(in: .whitespaces).isEmpty else {
+        guard !trimmedCode.isEmpty else {
             throw CloudClientError.failure(message: "请输入短信验证码")
         }
         let params: [String: Any] = [
-            "mobile": phone,
-            "code": code,
+            "mobile": normalizedPhone,
+            "code": trimmedCode,
             "loginAppType": 1,
             "password": password ?? NSNull(),
             "registrationId": "",
@@ -473,7 +481,7 @@ public final class YadeaCloudClient: VehicleCloudService {
               let token = stringValue(data["token"]) else {
             throw CloudClientError.failure(message: "登录响应缺少授权信息，请重试")
         }
-        var result: [String: String] = ["token": token, "phone": phone]
+        var result: [String: String] = ["token": token, "phone": normalizedPhone]
         for key in ["userId", "tokenExpire"] {
             if let val = stringValue(data[key]) { result[key] = val }
         }
@@ -535,7 +543,12 @@ public final class YadeaCloudClient: VehicleCloudService {
             var unavailable: String?
             if refresh || known == nil || options[known!] == nil {
                 do {
-                    let token = batchTokens[address] ?? (try await fetchIndividualToken(session: session, vin: vin, address: address, refresh: refresh))
+                    let token: String?
+                    if let cached = batchTokens[address] {
+                        token = cached
+                    } else {
+                        token = try await fetchIndividualToken(session: session, vin: vin, address: address, refresh: refresh)
+                    }
                     guard let token, token.count == 32 && token.allSatisfy({ $0.isHexDigit }) else {
                         throw CloudClientError.failure(message: "云端未提供当前协议可用的车主令牌")
                     }

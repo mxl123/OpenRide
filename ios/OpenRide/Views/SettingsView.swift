@@ -3,7 +3,6 @@ import SwiftUI
 
 struct SettingsView: View {
     @Environment(AppStore.self) private var store
-    let onStartDemo: () -> Void
 
     @State private var showCalibrationSheet = false
 
@@ -18,7 +17,6 @@ struct SettingsView: View {
                 autoControlSection
                 shortcutsSection
                 appearanceSection
-                demoSection
                 aboutSection
             }
             .navigationTitle("设置")
@@ -137,7 +135,7 @@ struct SettingsView: View {
         } header: {
             Text("自动感应策略")
         } footer: {
-            Text("感应上电与感应解锁互斥。单次接近仅自动触发一次，离开车辆并重新接近后才再次触发。")
+            Text("感应上电与感应解锁互斥。单次接近仅自动触发一次，离开车辆并重新接近后才再次触发。支持后台与锁屏自动感应；请保持应用在后台挂起，不要在多任务界面手动上滑关闭，否则 iOS 系统会停止蓝牙后台唤醒。")
         }
     }
 
@@ -175,18 +173,6 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
-        }
-    }
-
-    private var demoSection: some View {
-        Section {
-            Button(action: onStartDemo) {
-                Label("启动演示模式", systemImage: "flask")
-            }
-        } header: {
-            Text("体验与测试")
-        } footer: {
-            Text("无需绑定实车即可模拟蓝牙信号靠近与自动感应解锁效果。")
         }
     }
 

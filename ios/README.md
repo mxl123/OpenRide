@@ -17,7 +17,6 @@ OpenRide iOS 版使用原生 **SwiftUI + CoreBluetooth + CryptoKit/CommonCrypto 
   - 支持 1 米单点 RSSI 距离校准（0.5–5 米调节）、接近驻留确认与单次接近限制
 - **Siri 与快捷指令（AppIntents）**：
   - 支持“嘿 Siri，用 OpenRide 上电 / 解锁 / 锁车 / 寻车”，可绑定至 iPhone 操作按钮、锁屏或主屏幕快捷指令
-- **独立演示模式**：无需实车即可体验蓝牙信号接近与自动感应解锁流程。
 
 ## 环境与编译
 

@@ -15,9 +15,7 @@ struct VehicleDashboardView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if store.demo.active {
-                    DemoDashboardContent()
-                } else if let vehicle = store.selectedVehicle {
+                if let vehicle = store.selectedVehicle {
                     ActiveVehicleContent(
                         vehicle: vehicle,
                         actionHapticTick: $actionHapticTick,
@@ -34,31 +32,21 @@ struct VehicleDashboardView: View {
                             scannerTargetVehicleId = nil
                             showScanner = true
                         },
-                        onImportKey: { showKeyImporter = true },
-                        onStartDemo: { store.startDemo() }
+                        onImportKey: { showKeyImporter = true }
                     )
                 }
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle(store.demo.active ? "演示模式" : "OpenRide")
+            .navigationTitle("OpenRide")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
-                if !store.demo.active {
-                    if !store.vehicles.isEmpty {
-                        ToolbarItem(placement: .topBarLeading) {
-                            vehicleSwitcherMenu
-                        }
+                if !store.vehicles.isEmpty {
+                    ToolbarItem(placement: .topBarLeading) {
+                        vehicleSwitcherMenu
                     }
-                    ToolbarItem(placement: .topBarTrailing) {
-                        addActionsMenu
-                    }
-                } else {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("退出") {
-                            store.endDemo()
-                        }
-                        .fontWeight(.semibold)
-                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    addActionsMenu
                 }
             }
             .sheet(isPresented: $showScanner) {
@@ -107,12 +95,6 @@ struct VehicleDashboardView: View {
                     }
                 }
             }
-            Divider()
-            Button {
-                store.startDemo()
-            } label: {
-                Label("体验演示模式", systemImage: "flask")
-            }
         } label: {
             Label("切换车辆", systemImage: "chevron.down.circle.fill")
                 .labelStyle(.iconOnly)
@@ -137,12 +119,6 @@ struct VehicleDashboardView: View {
                 showKeyImporter = true
             } label: {
                 Label("导入 JSON 钥匙文件", systemImage: "doc.badge.plus")
-            }
-            Divider()
-            Button {
-                store.startDemo()
-            } label: {
-                Label("演示模式", systemImage: "flask")
             }
         } label: {
             Image(systemName: "plus")
@@ -174,7 +150,6 @@ private struct WelcomeEmptyContent: View {
     let onLoginAccounts: () -> Void
     let onScanVehicle: () -> Void
     let onImportKey: () -> Void
-    let onStartDemo: () -> Void
 
     var body: some View {
         ScrollView {
@@ -258,13 +233,6 @@ private struct WelcomeEmptyContent: View {
                 }
                 .padding(18)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                Button(action: onStartDemo) {
-                    Label("无需实车，体验演示模式", systemImage: "flask")
-                        .font(.subheadline.weight(.medium))
-                }
-                .buttonStyle(.borderless)
-                .padding(.top, 4)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -809,132 +777,6 @@ struct SignalStatusBar: View {
             }
             ProgressView(value: normalizedProgress)
                 .tint(proximity == .near ? .green : .accentColor)
-        }
-    }
-}
-
-// MARK: - Demo Mode Dashboard
-
-private struct DemoDashboardContent: View {
-    @Environment(AppStore.self) private var store
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 16) {
-                VStack(spacing: 16) {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("小金豆 · 模拟车辆")
-                                .font(.title3.bold())
-                            Text("离线本地模拟，不发送任何蓝牙指令")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Label("安全演示", systemImage: "flask.fill")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.purple)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.purple.opacity(0.12), in: Capsule())
-                    }
-
-                    ZStack {
-                        Circle()
-                            .fill((store.demo.locked ? Color.indigo : Color.green).opacity(0.15))
-                            .frame(width: 84, height: 84)
-                        Image(systemName: store.demo.locked ? "lock.fill" : "lock.open.fill")
-                            .font(.system(size: 36, weight: .semibold))
-                            .foregroundStyle(store.demo.locked ? .indigo : .green)
-                            .contentTransition(.symbolEffect(.replace))
-                    }
-                    .padding(.vertical, 6)
-
-                    Text(store.demo.locked ? "已锁车" : "已解锁")
-                        .font(.title2.bold())
-
-                    Button {
-                        store.toggleDemoLock()
-                    } label: {
-                        Label(store.demo.locked ? "模拟解锁" : "模拟锁车", systemImage: store.demo.locked ? "lock.open.fill" : "lock.fill")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 4)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(store.demo.locked ? .blue : .indigo)
-                    .controlSize(.large)
-                }
-                .padding(20)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 14) {
-                    Toggle(isOn: Binding(
-                        get: { store.demo.autoUnlock },
-                        set: { store.setDemoAutoUnlock($0) }
-                    )) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("感应解锁")
-                                Text("模拟接近车辆达到阈值时自动解锁")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } icon: {
-                            Image(systemName: "wave.3.right")
-                                .foregroundStyle(Color.accentColor)
-                        }
-                    }
-
-                    Divider()
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("模拟蓝牙信号")
-                                .font(.subheadline.weight(.medium))
-                            Spacer()
-                            Text("\(store.demo.inputRssi) dBm")
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-
-                        Slider(
-                            value: Binding(
-                                get: { Double(store.demo.inputRssi) },
-                                set: { store.setDemoRssi(Int($0.rounded())) }
-                            ),
-                            in: -100 ... -35,
-                            step: 1
-                        )
-
-                        HStack(spacing: 12) {
-                            Button {
-                                store.setDemoRssi(-95)
-                            } label: {
-                                Label("走远", systemImage: "figure.walk.departure")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button {
-                                store.setDemoRssi(-42)
-                            } label: {
-                                Label("走近", systemImage: "figure.walk.arrival")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                        }
-                    }
-
-                    Divider()
-
-                    SignalStatusBar(signal: store.demo.signal, proximity: store.demo.proximity, calibration: nil)
-                }
-                .padding(18)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
         }
     }
 }

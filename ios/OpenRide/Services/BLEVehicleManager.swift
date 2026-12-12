@@ -34,9 +34,21 @@ public enum VehicleBLEUUIDs {
         "6E400001-B5A3-F393-E0A9-E50E24DCCA9E",
         "FEE7", "FFF0", "7800", "FFB0"
     ]
+
+    public static let backgroundScanServiceUUIDs: [CBUUID] = [
+        yadeaAuthService,
+        yadeaTtpControlService,
+        yadeaClassicControlService,
+        nordicUartService,
+        CBUUID(string: "FEE7"),
+        CBUUID(string: "FFF0"),
+        CBUUID(string: "7800"),
+        CBUUID(string: "FFB0")
+    ]
 }
 
-/// Manages CoreBluetooth scanning, proximity RSSI monitoring, peripheral retrieval, and GATT sessions.
+/// Manages CoreBluetooth scanning, proximity RSSI monitoring (foreground & background),
+/// state restoration, peripheral retrieval, and GATT sessions.
 public final class BLEVehicleManager: NSObject {
     public static let restoreIdentifier = "org.openride.ios.ble.central"
 
@@ -47,11 +59,19 @@ public final class BLEVehicleManager: NSObject {
     public var onBluetoothStateChanged: ((CBManagerState) -> Void)?
     public var onDiscoveredPeripheral: ((DiscoveredPeripheral) -> Void)?
     public var onMonitoredRssi: ((UUID, Int) -> Void)?
+    public var onMonitoredServiceUUIDs: ((UUID, [String]) -> Void)?
+    public var onMonitoredPresenceLost: ((UUID) -> Void)?
     public var onConnectionChanged: ((UUID, Bool) -> Void)?
 
     private var monitoredPeripheralId: UUID?
+    private var monitoredServiceUUIDs: [CBUUID] = []
     private var isDiscoveryScanning = false
     private var isMonitoringScanning = false
+    private var isBackgroundMode = false
+    private var controlBusy = false
+    private var suppressNextDisconnectPresenceLoss = false
+    private var monitoringPeripheral: CBPeripheral?
+    private var monitoringRssiTimer: DispatchSourceTimer?
     private weak var activeTransport: CoreBluetoothVehicleTransport?
 
     public override init() {
@@ -74,7 +94,7 @@ public final class BLEVehicleManager: NSObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.isDiscoveryScanning = true
-            self.updateScanState()
+            self.updateMonitoringStrategy()
         }
     }
 
@@ -82,50 +102,147 @@ public final class BLEVehicleManager: NSObject {
         queue.async { [weak self] in
             guard let self else { return }
             self.isDiscoveryScanning = false
-            self.updateScanState()
+            self.updateMonitoringStrategy()
         }
     }
 
-    public func startMonitoring(peripheralId: UUID?) {
+    public func startMonitoring(peripheralId: UUID?, serviceUUIDs: [String] = []) {
         queue.async { [weak self] in
             guard let self else { return }
+            if self.monitoredPeripheralId != peripheralId {
+                self.teardownMonitoringConnection(intentional: true)
+            }
             self.monitoredPeripheralId = peripheralId
+            let parsed = Self.parseServiceUUIDs(serviceUUIDs)
+            if !parsed.isEmpty {
+                self.monitoredServiceUUIDs = parsed
+            }
             self.isMonitoringScanning = (peripheralId != nil)
-            self.updateScanState()
+            self.updateMonitoringStrategy()
         }
     }
 
     public func stopMonitoring() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.teardownMonitoringConnection(intentional: true)
             self.monitoredPeripheralId = nil
+            self.monitoredServiceUUIDs = []
             self.isMonitoringScanning = false
-            self.updateScanState()
+            self.updateMonitoringStrategy()
         }
     }
 
-    private func updateScanState() {
+    public func setBackgroundMode(_ inBackground: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            guard self.isBackgroundMode != inBackground else { return }
+            self.isBackgroundMode = inBackground
+            if !inBackground {
+                // In foreground, switch back to fast continuous advertisement scanning
+                // and release any background-only RSSI monitoring connection.
+                self.teardownMonitoringConnection(intentional: true)
+            }
+            self.updateMonitoringStrategy()
+        }
+    }
+
+    private func updateMonitoringStrategy() {
         guard central.state == .poweredOn else { return }
-        if isDiscoveryScanning || isMonitoringScanning {
-            central.scanForPeripherals(
-                withServices: nil,
-                options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
-            )
+
+        if !isBackgroundMode {
+            if isDiscoveryScanning || isMonitoringScanning {
+                central.scanForPeripherals(
+                    withServices: nil,
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                )
+            } else {
+                central.stopScan()
+            }
+            return
+        }
+
+        // Background mode:
+        // 1. iOS ignores scanForPeripherals(withServices: nil) in the background, so always pass
+        //    explicit service UUIDs.
+        // 2. iOS coalesces background didDiscover callbacks (ignoring AllowDuplicatesKey), and some
+        //    vehicles do not advertise service UUIDs. Maintaining a pending central.connect(peripheral)
+        //    lets bluetoothd wake/relaunch the app as soon as the vehicle enters BLE range, then
+        //    periodic peripheral.readRSSI() tracks approach distance cleanly.
+        if isMonitoringScanning, let targetId = monitoredPeripheralId {
+            let scanServices = monitoredServiceUUIDs.isEmpty
+                ? VehicleBLEUUIDs.backgroundScanServiceUUIDs
+                : monitoredServiceUUIDs
+            central.scanForPeripherals(withServices: scanServices, options: nil)
+
+            if !controlBusy, let peripheral = retrievePeripheralLocked(identifier: targetId) {
+                monitoringPeripheral = peripheral
+                if peripheral.state == .connected {
+                    peripheral.delegate = self
+                    startMonitoringRssiTimer(for: peripheral)
+                    peripheral.readRSSI()
+                } else if peripheral.state != .connecting {
+                    central.connect(peripheral, options: nil)
+                }
+            }
         } else {
             central.stopScan()
+            teardownMonitoringConnection(intentional: true)
         }
+    }
+
+    private func startMonitoringRssiTimer(for peripheral: CBPeripheral) {
+        stopMonitoringRssiTimer()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(900), repeating: .milliseconds(900), leeway: .milliseconds(150))
+        timer.setEventHandler { [weak self, weak peripheral] in
+            guard let self, let peripheral else { return }
+            guard self.isBackgroundMode,
+                  self.isMonitoringScanning,
+                  !self.controlBusy,
+                  peripheral.identifier == self.monitoredPeripheralId,
+                  peripheral.state == .connected else {
+                self.stopMonitoringRssiTimer()
+                return
+            }
+            peripheral.readRSSI()
+        }
+        monitoringRssiTimer = timer
+        timer.resume()
+    }
+
+    private func stopMonitoringRssiTimer() {
+        monitoringRssiTimer?.cancel()
+        monitoringRssiTimer = nil
+    }
+
+    private func teardownMonitoringConnection(intentional: Bool) {
+        stopMonitoringRssiTimer()
+        if !controlBusy,
+           let peripheral = monitoringPeripheral,
+           peripheral.state == .connected || peripheral.state == .connecting {
+            if intentional {
+                suppressNextDisconnectPresenceLoss = true
+            }
+            central.cancelPeripheralConnection(peripheral)
+        }
+        monitoringPeripheral = nil
+    }
+
+    private func retrievePeripheralLocked(identifier: UUID) -> CBPeripheral? {
+        if let cached = peripheralsById[identifier] {
+            return cached
+        }
+        if let retrieved = central.retrievePeripherals(withIdentifiers: [identifier]).first {
+            peripheralsById[identifier] = retrieved
+            return retrieved
+        }
+        return nil
     }
 
     public func retrievePeripheral(identifier: UUID) -> CBPeripheral? {
         queue.sync {
-            if let cached = peripheralsById[identifier] {
-                return cached
-            }
-            if let retrieved = central.retrievePeripherals(withIdentifiers: [identifier]).first {
-                peripheralsById[identifier] = retrieved
-                return retrieved
-            }
-            return nil
+            retrievePeripheralLocked(identifier: identifier)
         }
     }
 
@@ -133,28 +250,60 @@ public final class BLEVehicleManager: NSObject {
         peripheralId: UUID,
         protocol vehicleProtocol: VehicleProtocol
     ) throws -> CoreBluetoothVehicleTransport {
-        guard let peripheral = retrievePeripheral(identifier: peripheralId) else {
-            throw OpenRideError.invalidState("未找到该车辆的蓝牙设备，请在车辆附近重新扫描配对")
-        }
-        let transport = CoreBluetoothVehicleTransport(
-            central: central,
-            peripheral: peripheral,
-            protocol: vehicleProtocol,
-            queue: queue,
-            onConnectionChanged: { [weak self] connected in
-                self?.onConnectionChanged?(peripheralId, connected)
+        return try queue.sync {
+            guard let peripheral = retrievePeripheralLocked(identifier: peripheralId) else {
+                throw OpenRideError.invalidState("未找到该车辆的蓝牙设备，请在车辆附近重新扫描配对")
             }
-        )
-        queue.sync {
+            stopMonitoringRssiTimer()
+            controlBusy = true
+
+            let transport = CoreBluetoothVehicleTransport(
+                central: central,
+                peripheral: peripheral,
+                protocol: vehicleProtocol,
+                queue: queue,
+                onConnectionChanged: { [weak self] connected in
+                    self?.onConnectionChanged?(peripheralId, connected)
+                },
+                onClosed: { [weak self] closedTransport in
+                    guard let self else { return }
+                    guard self.activeTransport == nil || self.activeTransport === closedTransport else { return }
+                    self.activeTransport = nil
+                    self.controlBusy = false
+                    self.suppressNextDisconnectPresenceLoss = true
+                    if self.isBackgroundMode && self.isMonitoringScanning {
+                        self.queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            guard let self, !self.controlBusy, self.isBackgroundMode, self.isMonitoringScanning else { return }
+                            self.updateMonitoringStrategy()
+                        }
+                    }
+                }
+            )
             self.activeTransport = transport
+            return transport
         }
-        return transport
     }
 
     public func cancelActiveTransport() {
         queue.async { [weak self] in
             self?.activeTransport?.cancel()
         }
+    }
+
+    private static func parseServiceUUIDs(_ raw: [String]) -> [CBUUID] {
+        var result: [CBUUID] = []
+        var seen = Set<String>()
+        for entry in raw {
+            let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard !trimmed.isEmpty, !seen.contains(trimmed) else { continue }
+            let isHex4Or8 = (trimmed.count == 4 || trimmed.count == 8)
+                && trimmed.allSatisfy { $0.isHexDigit }
+            let isFullUUID = UUID(uuidString: trimmed) != nil
+            guard isHex4Or8 || isFullUUID else { continue }
+            seen.insert(trimmed)
+            result.append(CBUUID(string: trimmed))
+        }
+        return result
     }
 
     /// Attempts to extract a 6-byte MAC address embedded in manufacturer advertising data.
@@ -185,8 +334,9 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         onBluetoothStateChanged?(central.state)
         if central.state == .poweredOn {
-            updateScanState()
+            updateMonitoringStrategy()
         } else {
+            stopMonitoringRssiTimer()
             activeTransport?.handleDisconnect(error: OpenRideError.invalidState("蓝牙未开启"))
         }
     }
@@ -195,7 +345,15 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
         if let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] {
             for peripheral in restored {
                 peripheralsById[peripheral.identifier] = peripheral
+                if peripheral.identifier == monitoredPeripheralId || monitoringPeripheral == nil {
+                    monitoringPeripheral = peripheral
+                }
             }
+        }
+        if let restoredServices = dict[CBCentralManagerRestoredStateScanServicesKey] as? [CBUUID],
+           !restoredServices.isEmpty,
+           monitoredServiceUUIDs.isEmpty {
+            monitoredServiceUUIDs = restoredServices
         }
     }
 
@@ -209,16 +367,29 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
         guard (-127 ... -1).contains(rssiValue) else { return }
         peripheralsById[peripheral.identifier] = peripheral
 
+        let serviceUUIDs = ((advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [])
+            .map { $0.uuidString }
+
         if let monitoredId = monitoredPeripheralId, peripheral.identifier == monitoredId {
+            if !serviceUUIDs.isEmpty {
+                let parsed = Self.parseServiceUUIDs(serviceUUIDs)
+                if !parsed.isEmpty && parsed != monitoredServiceUUIDs {
+                    monitoredServiceUUIDs = parsed
+                }
+                onMonitoredServiceUUIDs?(peripheral.identifier, serviceUUIDs)
+            }
             onMonitoredRssi?(peripheral.identifier, rssiValue)
+
+            if isBackgroundMode && !controlBusy && peripheral.state == .disconnected {
+                monitoringPeripheral = peripheral
+                central.connect(peripheral, options: nil)
+            }
         }
 
         if isDiscoveryScanning {
             let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
                 ?? peripheral.name
                 ?? ""
-            let serviceUUIDs = ((advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID]) ?? [])
-                .map { $0.uuidString }
             let mfgData = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data
             let inferredMac = Self.inferMacAddress(from: mfgData)
             let isLikely = Self.looksLikeVehicle(name: localName, serviceUUIDs: serviceUUIDs)
@@ -240,15 +411,62 @@ extension BLEVehicleManager: CBCentralManagerDelegate {
     }
 
     public func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        activeTransport?.handleConnect(peripheral: peripheral)
+        if controlBusy {
+            activeTransport?.handleConnect(peripheral: peripheral)
+            return
+        }
+        if isBackgroundMode && isMonitoringScanning && peripheral.identifier == monitoredPeripheralId {
+            suppressNextDisconnectPresenceLoss = false
+            monitoringPeripheral = peripheral
+            peripheral.delegate = self
+            startMonitoringRssiTimer(for: peripheral)
+            peripheral.readRSSI()
+        }
     }
 
     public func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        activeTransport?.handleConnectFailure(peripheral: peripheral, error: error)
+        if controlBusy {
+            activeTransport?.handleConnectFailure(peripheral: peripheral, error: error)
+            return
+        }
+        if isBackgroundMode && isMonitoringScanning && peripheral.identifier == monitoredPeripheralId {
+            queue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                guard let self, !self.controlBusy, self.isBackgroundMode, self.isMonitoringScanning else { return }
+                self.updateMonitoringStrategy()
+            }
+        }
     }
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        activeTransport?.handleDisconnect(error: error ?? OpenRideError.invalidState("车辆蓝牙连接已断开"))
+        if controlBusy {
+            activeTransport?.handleDisconnect(error: error ?? OpenRideError.invalidState("车辆蓝牙连接已断开"))
+            return
+        }
+        if peripheral.identifier == monitoredPeripheralId {
+            stopMonitoringRssiTimer()
+            let wasIntentional = suppressNextDisconnectPresenceLoss
+            suppressNextDisconnectPresenceLoss = false
+            if !wasIntentional {
+                onMonitoredPresenceLost?(peripheral.identifier)
+            }
+            if isBackgroundMode && isMonitoringScanning {
+                monitoringPeripheral = peripheral
+                central.connect(peripheral, options: nil)
+            }
+        }
+    }
+}
+
+extension BLEVehicleManager: CBPeripheralDelegate {
+    public func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
+        guard error == nil,
+              !controlBusy,
+              peripheral.identifier == monitoredPeripheralId else {
+            return
+        }
+        let rssiValue = RSSI.intValue
+        guard (-127 ... -1).contains(rssiValue) else { return }
+        onMonitoredRssi?(peripheral.identifier, rssiValue)
     }
 }
 
@@ -262,9 +480,11 @@ public final class CoreBluetoothVehicleTransport: NSObject, VehicleTransport {
     private let vehicleProtocol: VehicleProtocol
     private let queue: DispatchQueue
     private let onConnectionChanged: (Bool) -> Void
+    private let onClosed: ((CoreBluetoothVehicleTransport) -> Void)?
 
     private let stateLock = NSLock()
     private var cancelled = false
+    private var didNotifyClosed = false
     private var ready = false
     private var isConnected = false
 
@@ -303,13 +523,15 @@ public final class CoreBluetoothVehicleTransport: NSObject, VehicleTransport {
         peripheral: CBPeripheral,
         protocol vehicleProtocol: VehicleProtocol,
         queue: DispatchQueue,
-        onConnectionChanged: @escaping (Bool) -> Void
+        onConnectionChanged: @escaping (Bool) -> Void,
+        onClosed: ((CoreBluetoothVehicleTransport) -> Void)? = nil
     ) {
         self.central = central
         self.peripheral = peripheral
         self.vehicleProtocol = vehicleProtocol
         self.queue = queue
         self.onConnectionChanged = onConnectionChanged
+        self.onClosed = onClosed
         super.init()
     }
 
@@ -618,11 +840,20 @@ public final class CoreBluetoothVehicleTransport: NSObject, VehicleTransport {
             onConnectionChanged(false)
         }
         discardResponses()
-        queue.async { [weak self] in
-            guard let self else { return }
-            if self.peripheral.state == .connected || self.peripheral.state == .connecting {
-                self.central.cancelPeripheralConnection(self.peripheral)
+
+        stateLock.lock()
+        let shouldNotify = !didNotifyClosed
+        didNotifyClosed = true
+        stateLock.unlock()
+
+        let closedCallback = shouldNotify ? onClosed : nil
+        let centralRef = central
+        let peripheralRef = peripheral
+        queue.async {
+            if peripheralRef.state == .connected || peripheralRef.state == .connecting {
+                centralRef.cancelPeripheralConnection(peripheralRef)
             }
+            closedCallback?(self)
         }
     }
 

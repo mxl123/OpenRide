@@ -57,6 +57,7 @@ public struct SavedVehicle: Codable, Equatable, Identifiable, Sendable {
     public var name: String
     public var macAddress: String?
     public var peripheralIdentifier: UUID?
+    public var advertisedServiceUUIDs: [String]
     public var brand: VehicleBrand?
     public var vehicleProtocol: VehicleProtocol?
 
@@ -65,6 +66,7 @@ public struct SavedVehicle: Codable, Equatable, Identifiable, Sendable {
         name: String,
         macAddress: String? = nil,
         peripheralIdentifier: UUID? = nil,
+        advertisedServiceUUIDs: [String] = [],
         brand: VehicleBrand? = nil,
         vehicleProtocol: VehicleProtocol? = nil
     ) {
@@ -72,8 +74,24 @@ public struct SavedVehicle: Codable, Equatable, Identifiable, Sendable {
         self.name = name
         self.macAddress = macAddress
         self.peripheralIdentifier = peripheralIdentifier
+        self.advertisedServiceUUIDs = advertisedServiceUUIDs
         self.brand = brand
         self.vehicleProtocol = vehicleProtocol
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, macAddress, peripheralIdentifier, advertisedServiceUUIDs, brand, vehicleProtocol
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        name = try container.decode(String.self, forKey: .name)
+        macAddress = try container.decodeIfPresent(String.self, forKey: .macAddress)
+        peripheralIdentifier = try container.decodeIfPresent(UUID.self, forKey: .peripheralIdentifier)
+        advertisedServiceUUIDs = try container.decodeIfPresent([String].self, forKey: .advertisedServiceUUIDs) ?? []
+        brand = try container.decodeIfPresent(VehicleBrand.self, forKey: .brand)
+        vehicleProtocol = try container.decodeIfPresent(VehicleProtocol.self, forKey: .vehicleProtocol)
     }
 
     public var displayAddress: String {
@@ -141,7 +159,6 @@ public struct RideEvent: Codable, Equatable, Identifiable, Sendable {
     public let timestamp: Date
     public let title: String
     public let detail: String
-    public let isDemo: Bool
     public let symbolName: String
 
     public init(
@@ -149,14 +166,12 @@ public struct RideEvent: Codable, Equatable, Identifiable, Sendable {
         timestamp: Date = Date(),
         title: String,
         detail: String,
-        isDemo: Bool = false,
         symbolName: String = "antenna.radiowaves.left.and.right"
     ) {
         self.id = id
         self.timestamp = timestamp
         self.title = title
         self.detail = detail
-        self.isDemo = isDemo
         self.symbolName = symbolName
     }
 }
@@ -217,15 +232,6 @@ public struct MonitorState: Equatable {
     public var errorMessage: String?
     public var calibrationRssi: Int?
     public var calibrationSampleCount: Int = 0
-}
-
-public struct DemoModeState: Equatable {
-    public var active: Bool = false
-    public var locked: Bool = true
-    public var autoUnlock: Bool = false
-    public var inputRssi: Int = -90
-    public var signal: Int?
-    public var proximity: ProximityState = .waiting
 }
 
 // MARK: - Cloud Account Models

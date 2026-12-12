@@ -61,26 +61,38 @@ final class OpenRideCoreTests: XCTestCase {
         XCTAssertEqual(samples.median(now: 4000), -60)
     }
 
-    func testAutoUnlockAndDemoSession() {
-        let session = DemoSession(
-            config: ProximityConfig(enterRssi: -60, dwellMs: 1000, minSamples: 3),
-            cooldownMs: 30_000
-        )
-        session.autoUnlock = true
-        XCTAssertTrue(session.locked)
+    func testAutoUnlockControllerAndProximityEngine() {
+        final class MockVehicleDriver: VehicleDriver {
+            let supportsUnlock = true
+            let isAuthorized = true
+            var locked = true
+            var isLocked: Bool? { locked }
+            func unlock() -> VehicleDriverResult {
+                locked = false
+                return .confirmed
+            }
+        }
 
-        XCTAssertEqual(session.sample(rssi: -45, now: 1000), .ignored)
-        XCTAssertEqual(session.sample(rssi: -45, now: 1500), .ignored)
-        XCTAssertEqual(session.sample(rssi: -45, now: 2000), .confirmed)
-        XCTAssertFalse(session.locked)
+        let driver = MockVehicleDriver()
+        let engine = ProximityEngine(initialConfig: ProximityConfig(enterRssi: -60, dwellMs: 1000, minSamples: 3))
+        let controller = AutoUnlockController(driver: driver, cooldownMs: 30_000)
+        controller.enabled = true
+        XCTAssertTrue(driver.locked)
+
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 1000), now: 1000), .ignored)
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 1500), now: 1500), .ignored)
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 2000), now: 2000), .confirmed)
+        XCTAssertFalse(driver.locked)
 
         // Manual lock suppresses re-trigger during the same approach
-        session.lock()
-        XCTAssertTrue(session.locked)
-        XCTAssertEqual(session.sample(rssi: -45, now: 2600), .ignored)
-        XCTAssertEqual(session.sample(rssi: -45, now: 3200), .ignored)
-        XCTAssertEqual(session.sample(rssi: -45, now: 3800), .ignored)
-        XCTAssertTrue(session.locked)
+        driver.locked = true
+        engine.requireDeparture()
+        controller.suppressCurrentApproach()
+        XCTAssertTrue(driver.locked)
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 2600), now: 2600), .ignored)
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 3200), now: 3200), .ignored)
+        XCTAssertEqual(controller.onEvent(engine.sample(rssi: -45, now: 3800), now: 3800), .ignored)
+        XCTAssertTrue(driver.locked)
     }
 
     // MARK: - AIMA Standard Protocol
@@ -240,6 +252,10 @@ final class OpenRideCoreTests: XCTestCase {
     }
 
     func testAimaCloudSigningDeterministic() throws {
+        XCTAssertEqual(CloudMacNormalizer.normalizeChinaPhone("+86 138-0013-8000"), "13800138000")
+        XCTAssertTrue(CloudMacNormalizer.isValidChinaPhone("+86 138 0013 8000"))
+        XCTAssertFalse(CloudMacNormalizer.isValidChinaPhone("138001380001"))
+
         let signed = try AimaCloudSigning.signedBody(
             path: "/user/appUser/sendSmsCode",
             data: ["mobile": "13800138000", "type": "2"],

@@ -25,10 +25,7 @@ struct ContentView: View {
                     }
                     .tag(Tab.activity)
 
-                SettingsView(onStartDemo: {
-                    store.startDemo()
-                    selectedTab = .vehicles
-                })
+                SettingsView()
                 .tabItem {
                     Label("设置", systemImage: "gearshape")
                 }
